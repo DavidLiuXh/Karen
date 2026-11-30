@@ -149,7 +149,7 @@ class Karen:
                 if ids:
                     return archived
             if archived is None and bound_task_id:
-                archived = await asyncio.to_thread(lookup, bound_task_id, completed_only=True)
+                archived = await asyncio.to_thread(lookup, bound_task_id, prefer_completed=True)
                 if archived is not None:
                     archived["match_reason"] = "bound_task"
             return archived
@@ -317,6 +317,7 @@ class Karen:
                 bound_delivery = {
                     "objective": archived["goal"]["objective"][:2000],
                     "delivered_files": archived["goal"].get("delivered_files", [])[:32],
+                    "execution_status": archived["goal"].get("execution_status"),
                 }
         if self.memory is not None and not session.routing.capability_question and (
             session.routing.handling == "assess" or "question" in session.routing.input_types

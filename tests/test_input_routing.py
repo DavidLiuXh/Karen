@@ -1721,7 +1721,7 @@ async def test_ambiguous_material_can_be_an_answer_but_not_an_operation_target(o
 @pytest.mark.parametrize("followup", [False, True])
 @pytest.mark.parametrize("reference", [
     "id", "quote", "bound", "stale_id", "missed_history", "snapshot", "scoped",
-    "short_id", "missing_id", "ambiguous_ids", "read_id",
+    "short_id", "missing_id", "ambiguous_ids", "read_id", "failed_bound",
 ])
 async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path, followup, reference):
     from uuid import uuid4
@@ -1733,6 +1733,7 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
     bound = reference not in {"id", "quote"}
     task_id = "abc12345"
     explicit_in_bound = reference in {"short_id", "missing_id", "ambiguous_ids", "read_id"}
+    completed_delivery = bound and not explicit_in_bound and reference != "failed_bound"
     current_id = "e456abcd" if explicit_in_bound else task_id
     request_id, run_id = uuid4().hex, uuid4().hex
     root = tmp_path / "observability"
@@ -1743,11 +1744,11 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
         old_observer.emit("input.received", data={"text": original})
         old_observer.emit("execution.result", data={
             "run_id": run_id,
-            "execution_status": "COMPLETED" if bound and not explicit_in_bound else "FAILED",
-            "output_complete": bound and not explicit_in_bound,
+            "execution_status": "COMPLETED" if completed_delivery else "FAILED",
+            "output_complete": completed_delivery,
             "outputs": {"files": ["/tmp/sample/guide.md"]},
         })
-        if bound and not explicit_in_bound:
+        if completed_delivery:
             old_observer.emit("execution.result", data={
                 "run_id": uuid4().hex, "execution_status": "FAILED", "output_complete": False,
             })
@@ -1788,6 +1789,8 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
         else "请补充到这份使用说明中"
     )
     user_input = "就是保存示例工程" if followup else first_input
+    if reference == "failed_bound":
+        user_input = "重试一次。"
     if explicit_in_bound:
         user_input = {
             "short_id": f"我指的是任务{task_id.upper()}",
@@ -1876,15 +1879,19 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
         elif bound:
             assert history.messages[0]["task_id"] == task_id
             assert history.reason == "execution_record_bound_task"
-            delivered = json.loads(history.messages[0]["content"])["delivered_files"]
-            if reference == "snapshot":
+            context = json.loads(history.messages[0]["content"])
+            if reference == "failed_bound":
+                assert context["execution_status"] == "FAILED"
+                assert not context.get("delivered_files")
+            elif reference == "snapshot":
+                delivered = context["delivered_files"]
                 recovered = Path(delivered[0])
                 assert recovered.is_file()
                 assert recovered.is_relative_to(Path("/tmp").resolve())
                 assert recovered.read_text() == "archived guide"
                 assert snapshot.read_text() == "archived guide"
             else:
-                assert delivered == ["/tmp/sample/guide.md"]
+                assert context["delivered_files"] == ["/tmp/sample/guide.md"]
         assert history.messages[1]["content"] == "旧方案的代码正文。" * 700
         assert "unrelated" not in str(history.messages)
         assert any(r.role == "intent_clarity" for r in model.requests)

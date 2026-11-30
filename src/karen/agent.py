@@ -18,6 +18,7 @@ from .context.retrieval import fit_history_messages
 from .intent import IntentRecognizer, IntentSession
 from .observability import Observer
 from .observability.viewer import TraceStore
+from .task.addressing import task_reference_ids
 from .task.resources import ExecutionResources
 from .workflow import CompletedWorkflowRun, ReusableWorkflows, WorkflowRequest
 
@@ -111,19 +112,20 @@ class Karen:
         if self.memory is not None:
             self.memory.finish_request(session.conversation_id, session.request_id)
 
-    async def _recorded_task_history(self, session, user_input, *, search_quotes=False, bound_task_id=None):
+    async def _recorded_task_history(
+        self, session, user_input, *, task_ids, search_quotes=False, bound_task_id=None
+    ):
         if self.observer.root_dir is None:
             return None
         user_messages = [user_input]
         if bound_task_id is None:
             user_messages.extend(m.content for m in reversed(session.messages) if m.role == "user")
-        for text in user_messages:
-            ids = set(re.findall(
-                r"(?:task\s*id|任务\s*(?:id|编号))\s*(?:为|是|is\b|[:：=])?\s*`?([a-f0-9]{8})(?![a-z0-9_])",
-                text.lower(),
-            ))
-            if ids:
-                break
+        ids = task_ids
+        if not ids:
+            for text in user_messages[1:]:
+                ids = task_reference_ids(text)
+                if ids:
+                    break
         excerpts = []
         if len(ids) > 1:
             return None
@@ -147,7 +149,7 @@ class Karen:
                 if ids:
                     return archived
             if archived is None and bound_task_id:
-                archived = await asyncio.to_thread(lookup, bound_task_id, completed_only=True)
+                archived = await asyncio.to_thread(lookup, bound_task_id, prefer_completed=True)
                 if archived is not None:
                     archived["match_reason"] = "bound_task"
             return archived
@@ -302,12 +304,20 @@ class Karen:
             )
         archived = None
         bound_delivery = None
-        if bound_task_id and session.routing.handling == "assess":
-            archived = await self._recorded_task_history(session, user_input, bound_task_id=bound_task_id)
+        task_ids = task_reference_ids(user_input)
+        assess = session.routing.handling == "assess"
+        resolve_explicit = bool(task_ids) and (
+            assess or ("question" in session.routing.input_types and not session.routing.capability_question)
+        )
+        if resolve_explicit or (bound_task_id and assess):
+            archived = await self._recorded_task_history(
+                session, user_input, task_ids=task_ids, bound_task_id=bound_task_id,
+            )
             if archived is not None and archived["match_reason"] == "bound_task":
                 bound_delivery = {
                     "objective": archived["goal"]["objective"][:2000],
                     "delivered_files": archived["goal"].get("delivered_files", [])[:32],
+                    "execution_status": archived["goal"].get("execution_status"),
                 }
         if self.memory is not None and not session.routing.capability_question and (
             session.routing.handling == "assess" or "question" in session.routing.input_types
@@ -325,11 +335,13 @@ class Karen:
                     bound_delivery=bound_delivery,
                 )
             )
-        if session.routing.handling == "assess":
+        unresolved_task_reference = False
+        if assess or resolve_explicit:
             requires_history = bool(recalled and recalled.coverage.get("requires_history"))
-            if not bound_task_id or requires_history:
+            if assess and not task_ids and (not bound_task_id or requires_history):
                 archived = await self._recorded_task_history(
-                    session, user_input, search_quotes=requires_history, bound_task_id=bound_task_id,
+                    session, user_input, task_ids=task_ids,
+                    search_quotes=requires_history, bound_task_id=bound_task_id,
                 )
             if archived is not None:
                 files = archived["goal"].get("delivered_files")
@@ -372,6 +384,18 @@ class Karen:
                 self.observer.emit("memory.history." + archived["match_reason"], data={
                     key: archived[key] for key in ("task_id", "request_id", "run_id")
                 })
+            elif task_ids:
+                unresolved_task_reference = True
+                recalled = recalled or RecallResult(status="unavailable")
+                recalled = recalled.model_copy(update={
+                    "history": History(
+                        status="ambiguous" if len(task_ids) > 1 else "unavailable",
+                        reason="explicit_task_reference_unresolved",
+                        complete=False,
+                    ),
+                    "related_request_ids": [],
+                    "coverage": {**recalled.coverage, "requires_history": True},
+                })
         memory_context = recalled.context() if recalled is not None else None
         kwargs = {"memory_context": memory_context} if memory_context is not None else {}
         workflow = None
@@ -383,6 +407,7 @@ class Karen:
         )
         if (
             self.workflows is not None
+            and not unresolved_task_reference
             and (not uses_bound_delivery_only or session.workflow_pending is not None)
             and session.routing.handling == "assess"
             and (
@@ -455,6 +480,7 @@ class Karen:
                 session = session.model_copy(update={"workflow_pending": None})
         if (
             recalled is not None
+            and not unresolved_task_reference
             and session.goal is None
             and session.routing.handling == "assess"
             and session.routing.task_relation == "new"

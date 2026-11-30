@@ -125,6 +125,41 @@ async def test_ambiguous_answer_kept_until_explicit_task_selection():
     await manager.close()
 
 
+@pytest.mark.parametrize("entry_state", ["unfocused", "focused", "pending"])
+async def test_explicit_task_number_bypasses_unassigned_input_buffer(entry_state):
+    agent = Agent()
+    manager = TaskManager(agent)
+    session = IntentSession()
+    try:
+        failed = manager.submit("fail", session)
+        waiting = manager.submit("clarify", session)
+        await manager.drain()
+        ui = TaskInteraction(manager, session)
+        if entry_state == "pending":
+            assert await ui.accept_input("明天") == messages.TASK_SELECT_OWNER
+        if entry_state != "unfocused":
+            ui.focus = waiting.task_id
+        pending = ui.pending
+        assert await ui.accept_input("重跑任务deadbeef") == messages.TASK_UNKNOWN
+        assert await ui.accept_input(
+            f"重跑任务{failed.task_id}或任务{waiting.task_id}"
+        ) == messages.TASK_REFERENCE_AMBIGUOUS
+        assert ui.pending is pending
+        assert failed.state == "failed" and waiting.state == "waiting"
+        text = f"重新触发下任务{failed.task_id}"
+        assert await ui.accept_input(text) == messages.TASK_ACCEPTED.format(task_id=failed.task_id)
+        assert ui.pending is pending
+        agent.release.set()
+        await manager.drain()
+        assert failed.state == "completed" and waiting.state == "waiting"
+        assert len(failed.turns) == 2 and failed.turns[0].event.state == "failed"
+        assert failed.turns[-1].text == text
+        assert len(manager.tasks) == 2
+    finally:
+        agent.release.set()
+        await manager.close()
+
+
 async def test_failure_isolated_and_close_rejects_new_work():
     agent = Agent()
     manager = TaskManager(agent)

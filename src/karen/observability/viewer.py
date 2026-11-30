@@ -272,7 +272,7 @@ class TraceStore:
         paths.sort(key=lambda p: p.stat().st_mtime if not p.is_symlink() else 0, reverse=True)
         return paths[:limit], limit is not None and len(paths) > limit
 
-    def task_execution(self, task_id=None, *, excerpts=(), completed_only=False):
+    def task_execution(self, task_id=None, *, excerpts=(), prefer_completed=False):
         """Resolve a displayed ID or uniquely quoted executed task."""
         if task_id is not None and not re.fullmatch(r"[a-f0-9]{8}", task_id):
             return None
@@ -286,6 +286,14 @@ class TraceStore:
             return None
         paths, _ = self._files()
         matches = {}
+
+        def completed(event):
+            data = event["data"]
+            return data.get("execution_status") == "COMPLETED" and data.get("output_complete") is True
+
+        def priority(event):
+            return prefer_completed and completed(event), event["timestamp_utc"]
+
         for path in paths:
             head, coverage = self._events(path, 8 * 1024)
             matching_excerpts = set()
@@ -315,16 +323,12 @@ class TraceStore:
                     and isinstance(recorded_task, str)
                     and re.fullmatch(r"[a-f0-9]{8}", recorded_task)
                     and (task_id is None or recorded_task == task_id)
-                    and (not completed_only or (
-                        event["data"].get("execution_status") == "COMPLETED"
-                        and event["data"].get("output_complete") is True
-                    ))
                     and event.get("request_id")
                     and isinstance(run_id, str)
                     and IDENTIFIER.fullmatch(run_id)
                 ):
                     latest, found = matches.get(recorded_task, (None, set()))
-                    if latest is None or event["timestamp_utc"] > latest["timestamp_utc"]:
+                    if latest is None or priority(event) > priority(latest):
                         latest = event
                     matches[recorded_task] = (latest, found | matching_excerpts)
         if task_id is None and len(matches) > 1:
@@ -339,7 +343,11 @@ class TraceStore:
         if goal.get("request_id") != latest["request_id"] or not goal.get("objective"):
             return None
         goal_summary = {key: goal[key] for key in ("objective", "inputs", "success_criteria") if key in goal}
-        if completed_only:
+        goal_summary.update({
+            key: latest["data"][key] for key in ("execution_status", "output_complete")
+            if key in latest["data"]
+        })
+        if prefer_completed and completed(latest):
             outputs = latest["data"].get("outputs")
             files = outputs.get("files") if isinstance(outputs, dict) else None
             if isinstance(files, list):

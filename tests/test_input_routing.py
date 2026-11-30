@@ -1719,7 +1719,10 @@ async def test_ambiguous_material_can_be_an_answer_but_not_an_operation_target(o
 
 
 @pytest.mark.parametrize("followup", [False, True])
-@pytest.mark.parametrize("reference", ["id", "quote", "bound", "stale_id", "missed_history", "snapshot", "scoped"])
+@pytest.mark.parametrize("reference", [
+    "id", "quote", "bound", "stale_id", "missed_history", "snapshot", "scoped",
+    "short_id", "missing_id", "ambiguous_ids", "read_id",
+])
 async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path, followup, reference):
     from uuid import uuid4
 
@@ -1729,6 +1732,8 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
 
     bound = reference not in {"id", "quote"}
     task_id = "abc12345"
+    explicit_in_bound = reference in {"short_id", "missing_id", "ambiguous_ids", "read_id"}
+    current_id = "e456abcd" if explicit_in_bound else task_id
     request_id, run_id = uuid4().hex, uuid4().hex
     root = tmp_path / "observability"
     old_observer = Observer(root)
@@ -1738,13 +1743,18 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
         old_observer.emit("input.received", data={"text": original})
         old_observer.emit("execution.result", data={
             "run_id": run_id,
-            "execution_status": "COMPLETED" if bound else "FAILED",
-            "output_complete": bound,
+            "execution_status": "COMPLETED" if bound and not explicit_in_bound else "FAILED",
+            "output_complete": bound and not explicit_in_bound,
             "outputs": {"files": ["/tmp/sample/guide.md"]},
         })
-        if bound:
+        if bound and not explicit_in_bound:
             old_observer.emit("execution.result", data={
                 "run_id": uuid4().hex, "execution_status": "FAILED", "output_complete": False,
+            })
+    if explicit_in_bound:
+        with old_observer.span("turn", task_id=current_id, request_id=request_id):
+            old_observer.emit("execution.result", data={
+                "run_id": run_id, "execution_status": "COMPLETED", "output_complete": True,
             })
     if reference == "stale_id":
         with old_observer.span("turn", task_id="deadbeef", request_id=request_id):
@@ -1777,6 +1787,14 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
         else f"之前我请你“{original}”执行失败了，请再试一次" if reference == "quote"
         else "请补充到这份使用说明中"
     )
+    user_input = "就是保存示例工程" if followup else first_input
+    if explicit_in_bound:
+        user_input = {
+            "short_id": f"我指的是任务{task_id.upper()}",
+            "missing_id": "我指的是任务 deadbeef",
+            "ambiguous_ids": f"我指的是任务{task_id}或任务{current_id}",
+            "read_id": f"任务＃{task_id}是什么？",
+        }[reference]
     session = IntentSession(timezone="UTC")
     if bound and not followup:
         session = session.model_copy(update={"messages": (Message(role="user", content=original),)})
@@ -1796,8 +1814,13 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
             "messages": (Message(role="user", content="参考任务 ID deadbeef 的写法"), *session.messages),
         })
     executor = FakeModelClient([graph_response(), {"draft": "已处理"}])
+    relation = "continue" if followup else "new"
+    responses = (
+        [routing("respond", types=["question"], relation=relation), reply("保存示例工程。")]
+        if reference == "read_id" else [routing(relation=relation), ready()]
+    )
     agent, model, _ = agent_for(
-        tmp_path, [routing(relation="continue" if followup else "new"), ready()],
+        tmp_path, responses,
         observer=observer, memory=memory, executor=executor,
     )
     if reference == "scoped":
@@ -1822,9 +1845,20 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
         agent.recover_deliveries = getattr(store, "recover_deliveries", None)
     try:
         turn = await agent.advance(
-            session, "就是保存示例工程" if followup else first_input,
-            continue_task=bound, task_id=task_id if bound else None,
+            session, user_input, continue_task=bound, task_id=current_id if bound else None,
         )
+        if reference in {"missing_id", "ambiguous_ids"}:
+            assert turn.session.questions and turn.result is None
+            assert turn.memory_result.history.status == (
+                "unavailable" if reference == "missing_id" else "ambiguous"
+            )
+            assert not turn.memory_result.related_request_ids
+            return
+        if reference == "read_id":
+            assert turn.session.reply == "保存示例工程。"
+            assert turn.result is None
+            assert turn.memory_result.history.messages[0]["task_id"] == task_id
+            return
         if reference == "scoped":
             agent.workflows.resolve.assert_not_awaited()
             assert not any(r.role == "memory_rerank" for r in backend.requests)
@@ -1836,7 +1870,10 @@ async def test_explicit_task_reference_uses_archived_goal_after_restart(tmp_path
         assert turn.memory_result.related_request_ids == [request_id]
         assert history.messages[0]["run_id"] == run_id
         assert "/tmp/sample" in history.messages[0]["content"]
-        if bound:
+        if explicit_in_bound:
+            assert history.messages[0]["task_id"] == task_id
+            assert history.reason == "execution_record_task_id"
+        elif bound:
             assert history.messages[0]["task_id"] == task_id
             assert history.reason == "execution_record_bound_task"
             delivered = json.loads(history.messages[0]["content"])["delivered_files"]

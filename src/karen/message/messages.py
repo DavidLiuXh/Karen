@@ -202,6 +202,7 @@ TASK_RESUME_UNCERTAIN = "节点 {node_id} 的外部操作结果未确认。请�
 TASK_RESUME_BLOCKED = "本轮暂时无法从检查点恢复（{code}）。"
 TASK_TRACE_REFERENCE = "追踪编号：{trace_id}"
 TASK_UNKNOWN = "没有找到这个任务，请用 /tasks 查看任务编号。"
+TASK_REFERENCE_AMBIGUOUS = "这条输入指定了多个任务，请明确要操作的一个任务编号。"
 TASK_FOCUSED = "已选中任务 [{task_id}]；下一条输入将继续此任务，后续追问保留上下文；使用 /new 发起独立任务。"
 TASK_CANCEL_REQUESTED = "[{task_id}] 已请求取消。"
 TASK_NOT_WAITING = "该任务当前不等待回答；运行中的任务请等待或取消，已结束的任务请使用 /new。"

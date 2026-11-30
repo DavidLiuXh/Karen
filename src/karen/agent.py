@@ -6,7 +6,6 @@ import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from unicodedata import normalize
 from uuid import uuid4
 
 from dynamic_graph import CancellationToken, DynamicGraphEngine, ExecutionPolicy, RunResult
@@ -19,6 +18,7 @@ from .context.retrieval import fit_history_messages
 from .intent import IntentRecognizer, IntentSession
 from .observability import Observer
 from .observability.viewer import TraceStore
+from .task.addressing import task_reference_ids
 from .task.resources import ExecutionResources
 from .workflow import CompletedWorkflowRun, ReusableWorkflows, WorkflowRequest
 
@@ -112,16 +112,6 @@ class Karen:
         if self.memory is not None:
             self.memory.finish_request(session.conversation_id, session.request_id)
 
-    @staticmethod
-    def _task_reference_ids(text):
-        # An ID must be explicitly labeled, so a bare short hash in a path or
-        # quoted result does not become a task reference.
-        return set(re.findall(
-            r"(?:\btask(?:\s*id)?|任务(?:\s*(?:id|编号))?)"
-            r"\s*(?:为|是|is\b|[:=])?\s*[`#]*\s*([a-f0-9]{8})(?![a-z0-9_])",
-            normalize("NFKC", text).casefold(),
-        ))
-
     async def _recorded_task_history(
         self, session, user_input, *, task_ids, search_quotes=False, bound_task_id=None
     ):
@@ -133,7 +123,7 @@ class Karen:
         ids = task_ids
         if not ids:
             for text in user_messages[1:]:
-                ids = self._task_reference_ids(text)
+                ids = task_reference_ids(text)
                 if ids:
                     break
         excerpts = []
@@ -314,7 +304,7 @@ class Karen:
             )
         archived = None
         bound_delivery = None
-        task_ids = self._task_reference_ids(user_input)
+        task_ids = task_reference_ids(user_input)
         assess = session.routing.handling == "assess"
         resolve_explicit = bool(task_ids) and (
             assess or ("question" in session.routing.input_types and not session.routing.capability_question)

@@ -7,6 +7,7 @@ from dynamic_graph.models.client import ModelCallError
 
 from ..intent.recognizer import Message
 from ..message import messages
+from .addressing import task_reference_ids
 from .storage import TaskStorageError
 
 
@@ -26,7 +27,7 @@ class TaskInteraction:
         received_at = received_at or datetime.now(UTC)
         routing = None
         if (text.strip() and not text.lstrip().startswith("/") and self.pending is None
-                and self.focus is not None and not self.explicit_focus):
+                and self.focus is not None and not self.explicit_focus and not task_reference_ids(text)):
             task = self.manager.tasks[self.focus]
             if task.closed:
                 self.focus = None
@@ -181,9 +182,14 @@ class TaskInteraction:
             else:
                 text = rest
         else:
-            if self.pending is not None:
+            task_ids = task_reference_ids(text) if not command.startswith("/") else set()
+            if len(task_ids) > 1:
+                return messages.TASK_REFERENCE_AMBIGUOUS
+            if task_ids:
+                target = next(iter(task_ids))
+            elif self.pending is not None:
                 return messages.TASK_SELECT_PENDING
-            if self.focus is not None:
+            elif self.focus is not None:
                 target = self.focus
             elif any(t.state == "waiting" and not t.closed for t in self.manager.tasks.values()):
                 self.pending = (text, received_at, source)

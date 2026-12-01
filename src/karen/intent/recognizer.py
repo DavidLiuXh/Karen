@@ -308,6 +308,7 @@ class IntentSession(IntentContract):
     reference_time_utc: datetime | None = None
     clarification_items: tuple[ClarificationItem, ...] = ()
     displayed_question_ids: tuple[str, ...] = ()
+    bound_workflow_id: str | None = None
     workflow_pending: dict[str, JsonValue] | None = None
     completed_run_id: str | None = None
     goal: GoalSpec | None = None

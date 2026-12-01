@@ -193,6 +193,15 @@ class Karen:
             async with self._foreground():
                 keep_open = False
                 try:
+                    if session.bound_workflow_id is not None:
+                        with self.observer.span("turn", request_id=session.request_id) as outcome:
+                            turn = await self._advance_bound_workflow(
+                                session, user_input, policy, cancellation_token, trace_id,
+                                task_id, turn_id,
+                            )
+                            outcome["outcome"] = turn.result.execution_status
+                            input_outcome.update(outcome)
+                            return turn
                     try:
                         routing = routing or await self.intent.classify(session, user_input)
                     except BaseException:
@@ -268,6 +277,37 @@ class Karen:
                 finally:
                     if not keep_open:
                         self.finish_memory_request(session)
+
+    async def _advance_bound_workflow(
+        self, session, text, policy, cancellation_token, trace_id, task_id, turn_id,
+    ):
+        from .intent.recognizer import Message
+
+        warnings = []
+        self.observer.emit("turn.input", data={"text": text, "timezone": session.timezone})
+        self._capture(session, "user_message", {"content": text}, warnings,
+                      occurred_at=session.reference_time_utc)
+        if self.workflows is None:
+            raise RunFailure("BOUND_WORKFLOW_UNAVAILABLE", "Workflow service is unavailable")
+        policy = policy or all_capabilities_policy(self.engine)
+        request = WorkflowRequest(
+            text=text, request_id=session.request_id, conversation_id=session.conversation_id,
+            received_at=session.reference_time_utc, timezone=session.timezone, policy=policy,
+            capabilities=[f"{c.name}@{c.version}" for c in self.engine.list_capabilities()],
+        )
+        try:
+            workflow = await self.workflows.bind(session.bound_workflow_id, request)
+        except (ValueError, OSError, TimeoutError) as exc:
+            raise RunFailure("BOUND_WORKFLOW_UNAVAILABLE", str(exc)) from exc
+        session = session.model_copy(update={
+            "goal": workflow.goal, "bound_workflow_id": None,
+            "messages": (*session.messages, Message(role="user", content=text)),
+        })
+        self._capture(session, "goal_created", session.goal.model_dump(mode="json"), warnings)
+        result, deliveries = await self._run_goal(
+            session, policy, cancellation_token, task_id, turn_id, trace_id, workflow,
+        )
+        return self._completed_turn(session, result, None, warnings, trace_id, deliveries, workflow)
 
     async def _advance_turn(
         self,
@@ -531,6 +571,12 @@ class Karen:
                 trace_id=trace_id,
             )
         self._capture(session, "goal_created", session.goal.model_dump(mode="json"), warnings)
+        result, deliveries = await self._run_goal(
+            session, policy, cancellation_token, task_id, turn_id, trace_id, workflow,
+        )
+        return self._completed_turn(session, result, recalled, warnings, trace_id, deliveries, workflow)
+
+    async def _run_goal(self, session, policy, cancellation_token, task_id, turn_id, trace_id, workflow):
         if policy is None:
             policy = all_capabilities_policy(self.engine)
         recovery = {}
@@ -569,7 +615,7 @@ class Karen:
                         **recovery,
                     )
                 deliveries = self._execution_result(result, task_id, turn_id)
-        return self._completed_turn(session, result, recalled, warnings, trace_id, deliveries, workflow)
+        return result, deliveries
 
     async def resume_execution(self, session, *, run_id, task_id, turn_id, cancellation_token):
         resume = getattr(self.engine, "resume", None)

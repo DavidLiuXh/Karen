@@ -40,10 +40,11 @@ from .templates import (
 
 
 class ReusableWorkflows:
-    def __init__(self, *, root_dir, runs_dir, model, observer=None):
+    def __init__(self, *, root_dir, runs_dir, model, observer=None, matching_enabled=False):
         self.storage = Storage(root_dir)
         self.runs_dir = Path(runs_dir).absolute()
         self.model = model
+        self.matching_enabled = matching_enabled
         self.observer = observer or Observer()
         self._queue = asyncio.Queue(maxsize=32)
         self._worker = None
@@ -823,7 +824,37 @@ class ReusableWorkflows:
                 },
             )
 
+    @staticmethod
+    def _authorized(definition, request):
+        authorized = set(
+            request.policy.allowed_tools
+            + request.policy.allowed_reducers
+            + request.policy.allowed_evaluators
+        )
+        return (
+            set(definition.required_capabilities) <= authorized & set(request.capabilities)
+            and set(definition.required_side_effect_tools) <= set(request.policy.allowed_side_effect_tools)
+        )
+
+    async def bind(self, workflow_id, request):
+        async with asyncio.timeout(15):
+            definition = await self._io(self.storage.load, workflow_id)
+            if not self._authorized(definition, request):
+                raise ValueError("workflow_unauthorized")
+            goal, graph, parameters, missing = instantiate(definition, request, {})
+            if missing:
+                raise ValueError("workflow_missing_parameters")
+        self.observer.emit("workflow.bound", data={
+            "workflow_id": definition.workflow_id, "version": definition.version,
+        })
+        return WorkflowResolution(
+            status="matched", reason="explicit_binding", workflow_id=definition.workflow_id,
+            version=definition.version, parameters=parameters, goal=goal, graph_spec=graph,
+        )
+
     async def resolve(self, request):
+        if not self.matching_enabled and request.pending is None:
+            return WorkflowResolution(status="no_match", reason="matching_disabled")
         with self.observer.span("workflow.resolve"):
             try:
                 async with asyncio.timeout(15):
@@ -841,17 +872,7 @@ class ReusableWorkflows:
             if pending
             else await self._io(self.storage.candidates, request.text)
         )
-        authorized = set(
-            request.policy.allowed_tools
-            + request.policy.allowed_reducers
-            + request.policy.allowed_evaluators
-        )
-        candidates = [
-            d
-            for d in candidates
-            if set(d.required_capabilities) <= authorized & set(request.capabilities)
-            and set(d.required_side_effect_tools) <= set(request.policy.allowed_side_effect_tools)
-        ]
+        candidates = [d for d in candidates if self._authorized(d, request)]
         if not candidates:
             self.observer.emit(
                 "workflow.resolve",

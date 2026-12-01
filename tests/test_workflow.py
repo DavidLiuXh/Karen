@@ -216,7 +216,7 @@ async def discover(tmp_path, *, model=None, observer=None, side_effect=False):
         root_dir=tmp_path / "workflows",
         runs_dir=engine.config.runs_dir,
         model=ObservedModel(model, observer) if observer else model,
-        observer=observer,
+        observer=observer, matching_enabled=True,
     )
     await workflows.start()
     trace_id = uuid4().hex
@@ -287,7 +287,8 @@ async def test_discovery_restart_match_and_real_prepared_execution(tmp_path):
     assert any(e["event_type"] == "workflow.saved" for e in store.trace(source_id)["events"])
     # Reopen definitions; restart does not require the source task or conversation.
     reopened = ReusableWorkflows(
-        root_dir=tmp_path / "workflows", runs_dir=tmp_path / "runs", model=WorkflowModel()
+        root_dir=tmp_path / "workflows", runs_dir=tmp_path / "runs", model=WorkflowModel(),
+        matching_enabled=True,
     )
     await reopened.start()
     try:
@@ -1014,3 +1015,35 @@ async def test_matching_preserves_template_use_with_only_applicable_memory(tmp_p
         assert model.requests[-1].input_data["memory"] == linked
     finally:
         await workflows.close()
+
+
+async def test_matching_off_still_allows_explicit_binding(tmp_path):
+    discovered, engine, model, _, _ = await discover(tmp_path)
+    workflow_id = discovered.storage.candidates("daily value")[0].workflow_id
+    await discovered.close()
+    workflows = ReusableWorkflows(
+        root_dir=tmp_path / "workflows", runs_dir=engine.config.runs_dir, model=model,
+    )
+    before = len(model.requests)
+    assert (await workflows.resolve(request(engine))).status == "no_match"
+    bound = await workflows.bind(workflow_id, request(engine))
+    assert bound.workflow_id == workflow_id
+    assert bound.parameters == {"date": "2026-10-25"}
+    assert len(model.requests) == before
+    first = workflows.storage.load(workflow_id)
+    source = {**first.source, "review_key": "binding_test_v2"}
+    second = first.model_copy(update={"version": 2, "source": source})
+    workflows.storage.save(second, "candidate")
+    assert (await workflows.bind(workflow_id, request(engine))).version == first.version
+    third = second.model_copy(update={
+        "version": 3, "source": {**source, "review_key": "binding_test_v3"},
+    })
+    workflows.storage.save(third, "enabled")
+    assert (await workflows.bind(workflow_id, request(engine))).version == third.version
+    assert len(model.requests) == before
+    agent = Karen(intent=None, engine=engine, workflows=workflows)
+    session = IntentSession(timezone="Asia/Shanghai", bound_workflow_id=workflow_id)
+    turn = await agent.advance(session, "scheduled input", received_at=request(engine).received_at)
+    assert turn.result.execution_status == "COMPLETED"
+    assert turn.session.goal.context["workflow"] == {"id": workflow_id, "version": third.version}
+    assert len(model.requests) == before

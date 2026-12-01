@@ -151,7 +151,7 @@ class TaskManager:
             raise TaskStorageError("TASK_STORAGE_UNAVAILABLE") from exc
 
     def submit(self, text, session, *, task_id=None, received_at=None, source=None, routing=None,
-               requeue_turn_id=None, resume_run_id=None):
+               requeue_turn_id=None, resume_run_id=None, bound_workflow_id=None):
         if self._closed:
             raise ValueError("TASK_MANAGER_CLOSED")
         if not text.strip():
@@ -164,7 +164,7 @@ class TaskManager:
                 task_id = uuid4().hex[:8]
             task = ManagedTask(
                 task_id,
-                session.new_request(),
+                session.new_request().model_copy(update={"bound_workflow_id": bound_workflow_id}),
                 title=text.splitlines()[0][:80],
             )
         else:
@@ -175,6 +175,8 @@ class TaskManager:
                     or (task.runner is not None and not task.runner.done())):
                 raise ValueError("TASK_NOT_WAITING")
         session = self.session_for(task)
+        if session.bound_workflow_id is not None and task_id in self.tasks and requeue_turn_id is None:
+            session = session.model_copy(update={"bound_workflow_id": None})
         turn_id = requeue_turn_id or uuid4().hex
         received_at = received_at or datetime.now(UTC)
         if self.store is not None:

@@ -429,3 +429,26 @@ async def test_console_management_bypasses_task_focus_and_delivers_scheduled_res
         assert next(iter(service.entries.values())).last_state == "completed"
     finally:
         service.close()
+
+
+async def test_configured_schedule_passes_binding_to_periodic_and_manual_runs(runtime, monkeypatch):
+    service, manager, agent, now = runtime
+    entry = create(service)
+    workflow_id = "a" * 32
+    monkeypatch.setenv("KAREN_SCHEDULE_WORKFLOW_BINDINGS",
+                       json.dumps({entry.schedule_id: workflow_id}))
+    service.close()
+    restarted = ScheduledTasks(root_dir=service.root, manager=manager, session=service.session,
+                               model=service.model, clock=lambda: now[0])
+    await restarted.start()
+    await restarted.stop()
+    try:
+        now[0] = entry.next_run
+        restarted.tick()
+        agent.release.set()
+        await asyncio.gather(*(task.runner for task in manager.tasks.values()))
+        restarted.apply(ScheduleCommand(action="run", target=entry.schedule_id))
+        await asyncio.gather(*(task.runner for task in manager.tasks.values()))
+        assert [session.bound_workflow_id for session, _, _ in agent.inputs] == [workflow_id] * 2
+    finally:
+        restarted.close()

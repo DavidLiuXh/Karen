@@ -199,10 +199,11 @@ def create_memory(model, *, rerank_model=None, observer=None) -> ContextMemory:
     )
 
 
-def create_workflows(model, engine, observer):
+def create_workflows(model, engine, observer, matching_enabled=False):
     return ReusableWorkflows(
         root_dir=Path.home() / ".Karne" / "workflows",
         runs_dir=engine.config.runs_dir, model=model, observer=observer,
+        matching_enabled=matching_enabled,
     )
 
 
@@ -337,6 +338,7 @@ async def converse(
     *, json_output: bool = False, timezone: str | None = None, observe_port: int | None = None,
     wechat: bool = False, cli: bool = False, use_glow: bool = False,
     max_concurrent_tasks: int = DEFAULT_MAX_CONCURRENT_TASKS,
+    match_workflows: bool = False,
 ) -> int:
     try:
         session = IntentSession(timezone=timezone) if timezone is not None else IntentSession()
@@ -403,7 +405,7 @@ async def converse(
         except (OSError, PersistenceError, RuntimeError):
             print(messages.MEMORY_STORAGE_UNAVAILABLE)
             return 1
-        workflows = create_workflows(memory_model, engine, observer)
+        workflows = create_workflows(memory_model, engine, observer, match_workflows)
         try:
             if workflows is not None:
                 try:
@@ -552,6 +554,7 @@ def main() -> None:
     )
     parser.add_argument("--max-concurrent-tasks", type=int, default=DEFAULT_MAX_CONCURRENT_TASKS,
                         help=messages.TASK_CONCURRENCY_HELP.format(count=DEFAULT_MAX_CONCURRENT_TASKS))
+    parser.add_argument("--match-workflows", action="store_true", help=messages.WORKFLOW_MATCH_HELP)
     parser.add_argument("--no-glow", action="store_true", help=messages.CLI_NO_GLOW_HELP)
     args = parser.parse_args()
     if args.max_concurrent_tasks < 1:
@@ -569,6 +572,8 @@ def main() -> None:
         options = {"wechat": True} if args.wechat else {}
         if args.cli:
             options["cli"] = True
+        if args.match_workflows:
+            options["match_workflows"] = True
         if args.no_glow:
             options["use_glow"] = False
         if args.max_concurrent_tasks != DEFAULT_MAX_CONCURRENT_TASKS:

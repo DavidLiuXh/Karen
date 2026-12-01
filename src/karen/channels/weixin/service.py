@@ -48,7 +48,10 @@ class WeixinChannel:
         source = self.store.scheduled_input(entry.schedule_id, entry.name)
         session = self.session.new_request().model_copy(update={"timezone": entry.rule.timezone})
         try:
-            return self.manager.submit(entry.prompt, session, received_at=now, source=source)
+            return self.manager.submit(
+                entry.prompt, session, received_at=now, source=source,
+                bound_workflow_id=self.schedules.workflow_bindings.get(entry.schedule_id),
+            )
         except ValueError:
             self.store.finish(source, session, messages.SCHEDULE_FAILED.format(
                 code="TASK_INPUT_REJECTED"), record=False)

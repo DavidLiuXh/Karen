@@ -73,6 +73,7 @@ async def recorded_source(tmp_path, *, spec=None, goal=None):
 
 async def service(tmp_path, engine, model, observer=None):
     workflows = ReusableWorkflows(
+        matching_enabled=True,
         root_dir=tmp_path / "workflows",
         runs_dir=engine.config.runs_dir,
         model=model,

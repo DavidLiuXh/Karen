@@ -8,20 +8,29 @@
 uv run --env-file .env karen --timezone Asia/Shanghai --observe
 ```
 
-不需要额外开关。新任务执行完成后，后台 worker 从实际运行记录提取模板。首次成功可以自动启用，但必须通过结构校验和有证据的业务核验；candidate 不参与自动执行。启动只对已保存候选安排当前提取版本尚未处理的重审（每次最多 32 个），不扫描任意历史 runs，也不重放工具来“试验”模板。
+新任务执行完成后，后台 worker 从实际运行记录提取模板。首次成功可以自动启用，但必须通过结构校验和有证据的业务核验；candidate 不参与自动执行。启动只对已保存候选安排当前提取版本尚未处理的重审（每次最多 32 个），不扫描任意历史 runs，也不重放工具来“试验”模板。
 
-下一次请求仍先输入路由、召回相关约束；匹配已启用模板时直接生成本轮 GoalSpec 与执行图，省去完整清晰度/意图提取和 planner。缺少必需参数进入同一请求的补参循环；目标、范围、交付或副作用不适用时走正常理解路径。已有普通澄清不被流程匹配抢占。
+自动匹配默认关闭，启动时加 `--match-workflows` 启用。已进入流程补参的请求可继续完成补参。启用后，新请求仍先输入路由、召回相关约束；匹配已启用模板时直接生成本轮 GoalSpec 与执行图，省去完整清晰度/意图提取和 planner。缺少必需参数进入同一请求的补参循环；目标、范围、交付或副作用不适用时走正常理解路径。已有普通澄清不被流程匹配抢占。
 
 日期默认值仅支持提取时明确声明的“本轮用户当地今天”；其他参数不把来源值当默认值。已绑定参数在补参期间保留，日期参照首次输入时间和用户时区。节点指令中未被精确槽位覆盖的变化值、未绑定的变量或缺少核验证据的模板不会自动启用。
+
+定时任务可在启动环境中设置 `KAREN_SCHEDULE_WORKFLOW_BINDINGS`，值为定时任务 ID 到流程 ID 的 JSON 对象。使用 `--env-file .env` 启动时可在该文件中设置，例如：
+
+```dotenv
+KAREN_SCHEDULE_WORKFLOW_BINDINGS='{"01234567":"0123456789abcdef0123456789abcdef"}'
+```
+
+绑定对周期触发和 `/schedule run` 均生效。每次执行按流程 ID 加载最新启用版本，使用触发时间和任务时区填充模板默认参数。直接绑定跳过路由、自动匹配和规划，执行前仍检查当前能力、授权和图。流程不可用、参数缺失或图校验失败会结束本次任务。修改绑定配置后需重启 Karen；流程新版本启用后在下一次执行时自动生效。
 
 ## 模块接口
 
 独立包 `karen.workflow` 导出：
 
-- `ReusableWorkflows(root_dir, runs_dir, model, observer)`：注入现有 ModelClient 和 Observer。
+- `ReusableWorkflows(root_dir, runs_dir, model, observer, matching_enabled=False)`：注入现有 ModelClient 和 Observer。
 - `await start()` / `await close()`：存储锁、单 worker、退出 drain；先关闭流程 worker，再关闭 Observer。
 - `submit(CompletedWorkflowRun)`：非等待式入队，返回 accepted/job_id 或拒绝原因；不在前台读文件或调用模型。
 - `await resolve(WorkflowRequest)`：同步等待完整匹配/绑定结果；15 秒总预算，不确定或失败返回 no_match。
+- `await bind(workflow_id, WorkflowRequest)`：按 ID 加载最新启用版并填充默认参数，不调用匹配模型。
 - `record_outcome(...)`：异步核验复用结果，统计每次运行；明确业务失败或图失效暂停模板，不自动重放。
 - `review_feedback(...)`：通过上一轮完成运行 ID、流程版本，或精确请求 ID 关联刚才的任务，后台判断否定和针对 unknown 标准的明确认可。证据记录原话、用户角色、标准 ID、原始事件/请求/trace 与来源运行；无关新话题、泛泛致谢不能改变模板状态。
 

@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import json
 import os
+import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +27,13 @@ class ScheduledTasks:
         self.observer = manager.observer
         self.submit = submit or self._submit
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.workflow_bindings = json.loads(os.environ.get("KAREN_SCHEDULE_WORKFLOW_BINDINGS", "{}"))
+        if not isinstance(self.workflow_bindings, dict) or any(
+            not re.fullmatch(r"[0-9a-f]{8}", key)
+            or not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value)
+            for key, value in self.workflow_bindings.items()
+        ):
+            raise ValueError("INVALID_SCHEDULE_WORKFLOW_BINDINGS")
         self.entries = {}
         self._origins = {}
         self.db = None
@@ -87,7 +95,10 @@ class ScheduledTasks:
 
     def _submit(self, entry, now):
         session = self.session.new_request().model_copy(update={"timezone": entry.rule.timezone})
-        return self.manager.submit(entry.prompt, session, received_at=now)
+        return self.manager.submit(
+            entry.prompt, session, received_at=now,
+            bound_workflow_id=self.workflow_bindings.get(entry.schedule_id),
+        )
 
     def _busy(self, entry):
         task = self.manager.tasks.get(entry.last_task_id)
@@ -212,12 +223,17 @@ class ScheduledTasks:
         active = self.manager.tasks.get(entry.last_task_id)
         state = active.state if active else entry.last_state
         state = messages.TASK_STATE_LABELS.get(state, messages.SCHEDULE_STATE_LABELS.get(state, state))
-        return messages.SCHEDULE_ITEM.format(
+        description = messages.SCHEDULE_ITEM.format(
             schedule_id=entry.schedule_id, name=entry.name, timing=timing,
             timezone=rule.timezone, next_time=next_time, state=state,
             task_id=entry.last_task_id or "—", prompt=entry.prompt,
             skipped=messages.SCHEDULE_SKIP_LABELS.get(entry.last_skip, "—"),
         )
+
+        workflow_id = self.workflow_bindings.get(entry.schedule_id)
+        if workflow_id:
+            description += "\n" + messages.SCHEDULE_BOUND_WORKFLOW.format(workflow_id=workflow_id)
+        return description
 
     async def handle(self, text):
         parts = text.strip().split(maxsplit=1)

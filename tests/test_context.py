@@ -2920,3 +2920,101 @@ async def test_recall_and_rerank_candidate_counts_are_configurable(tmp_path, mon
         assert len(result.m2) == 1
     finally:
         await service.close()
+
+
+async def test_batch_restores_exact_metadata_quotes_without_model_repair(memory, monkeypatch):
+    service, model = memory
+    pointers_by_kind = {
+        "goal_created": (
+            ("/payload/inputs/a_share_trade_date", "2026-12-01", "assistant"),
+            ("/payload/inputs/us_market_session_date", "2026-11-30", "assistant"),
+            ("/payload/inputs/local_datetime", "2026-12-01T10:00:11+08:00", "assistant"),
+        ),
+        "task_result": (("/payload/execution_status", "COMPLETED", "tool"),),
+    }
+    original = model.generate
+
+    async def generate(request):
+        response = await original(request)
+        if request.role != "memory_extract" or "new_event_ids" not in request.input_data:
+            return response
+        events = {item["event_id"]: item for item in request.input_data["events"]}
+        for entry in response.payload["events"]:
+            kind = events[entry["event_id"]]["event_type"]
+            if kind in pointers_by_kind:
+                entry["summaries"] = [{
+                    "text": f"Recorded {kind} metadata",
+                    "event_kind": "statement",
+                    "evidence": [{
+                        "event_id": entry["event_id"], "pointer": pointer,
+                        "quote": quote if "validation_error" in request.input_data else None,
+                    } for pointer, quote, _ in pointers_by_kind[kind]],
+                }]
+        return response
+
+    monkeypatch.setattr(model, "generate", generate)
+    source_events = [
+        event("请分析不同市场走势。"),
+        event("", kind="goal_created").model_copy(update={"payload": {
+            "inputs": {
+                "a_share_trade_date": "2026-12-01", "us_market_session_date": "2026-11-30",
+                "local_datetime": "2026-12-01T10:00:11+08:00",
+            },
+        }}),
+        event("", kind="task_result").model_copy(update={"payload": {
+            "execution_status": "COMPLETED",
+        }}),
+    ]
+    for raw in source_events:
+        service.submit(raw, deferred=True)
+    service.finish_request("conversation", "task-1")
+    await service.flush()
+
+    requests = [req for req in model.requests if req.role == "memory_extract"]
+    assert len(requests) == 1
+    assert set(requests[0].input_data["new_event_ids"]) == {raw.event_id for raw in source_events}
+    assert not any(req.role == "memory_verify" for req in model.requests)
+    _, memories, _ = service.storage.snapshot()
+    assert not any(record.layer == "m1" for record in memories.values())
+    for raw in source_events[1:]:
+        for pointer, quote, role in pointers_by_kind[raw.event_type]:
+            source = next(
+                ref for record in memories.values() if record.layer == "m2"
+                for ref in record.sources if ref.event_id == raw.event_id and ref.pointer == pointer
+            )
+            assert (source.quote, source.source_role) == (quote, role)
+            detail = await service.search_details(DetailQuery(text="", sources=[source]))
+            assert detail.hits[0].text == quote
+
+
+@pytest.mark.parametrize(("kind", "payload", "pointer", "quote", "fact", "code"), [
+    ("task_result", {"execution_status": "COMPLETED"}, "/payload/missing", None, False,
+     "INVALID_SOURCE_POINTER"),
+    ("task_result", {"execution_status": "COMPLETED"}, "/payload/execution_status", "FAILED",
+     False, "INVALID_SOURCE_QUOTE"),
+    ("task_result", {"execution_status": "COMPLETED"}, "/payload/execution_status", None, True,
+     "SOURCE_TEXT_REQUIRES_QUOTE"),
+    ("task_result", {"outputs": "x" * 11997, "execution_status": "COMPLETED"},
+     "/payload/execution_status", None, False, "SOURCE_VALUE_NOT_FULLY_VISIBLE"),
+    ("goal_created", {"inputs": {"a_share_trade_date": "2026-02-30"}},
+     "/payload/inputs/a_share_trade_date", None, False, "SOURCE_TEXT_REQUIRES_QUOTE"),
+    ("user_message", {"content": "COMPLETED"}, "/payload/content", None, False,
+     "SOURCE_TEXT_REQUIRES_QUOTE"),
+    ("goal_created", {"inputs": {"local_datetime": "2026-12-01T10:00:11"}},
+     "/payload/inputs/local_datetime", None, False, "SOURCE_TEXT_REQUIRES_QUOTE"),
+    ("goal_created", {"inputs": {"unspecified_date": "2026-12-01"}},
+     "/payload/inputs/unspecified_date", None, False, "SOURCE_TEXT_REQUIRES_QUOTE"),
+])
+async def test_metadata_quote_recovery_preserves_evidence_boundary(memory, kind, payload, pointer, quote, fact, code):
+    from karen.context.contracts import Extraction
+
+    service, _ = memory
+    raw = event("", kind=kind).model_copy(update={"payload": payload})
+    evidence = [{"event_id": raw.event_id, "pointer": pointer, "quote": quote}]
+    candidate = {"text": "Extracted value", "evidence": evidence}
+    extraction = Extraction.model_validate(
+        {"facts": [{**candidate, "candidate_id": "metadata", "fact_key": "test.metadata", "value": "COMPLETED"}]}
+        if fact else {"summaries": [{**candidate, "event_kind": "statement"}]}
+    )
+    with pytest.raises(ValueError, match=code):
+        await service._extractor.check_extraction(extraction, raw, {raw.event_id: raw})

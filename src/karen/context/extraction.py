@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import date, datetime
 from typing import TypedDict
 
 from dynamic_graph.models.client import (
@@ -211,6 +212,43 @@ class Extractor:
             inputs.append(data)
         return inputs
 
+    def _visible_source_value(self, event, pointer):
+        raw = event.model_dump(mode="json")
+        try:
+            value = pointer_value(raw, pointer)
+            views = (self.extraction_inputs([event])[0], bounded_data(raw))
+            if all(encode(pointer_value(view, pointer)) == encode(value) for view in views):
+                return value
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
+        raise ValueError("SOURCE_VALUE_NOT_FULLY_VISIBLE")
+
+    def _metadata_quote(self, event, pointer):
+        source = (event.event_type, pointer)
+        if source == ("task_result", "/payload/execution_status"):
+            value = self._visible_source_value(event, pointer)
+            return value if value in ("COMPLETED", "FAILED", "CANCELLED") else None
+        if event.event_type == "goal_created" and pointer in {
+            "/payload/inputs/a_share_trade_date",
+            "/payload/inputs/us_market_session_date",
+            "/payload/inputs/local_datetime",
+        }:
+            value = self._visible_source_value(event, pointer)
+            if not isinstance(value, str) or len(value) > 32:
+                return None
+            try:
+                parsed = (
+                    datetime.fromisoformat(value) if pointer.endswith("/local_datetime")
+                    else date.fromisoformat(value)
+                )
+            except ValueError:
+                return None
+            if parsed.isoformat() == value and (
+                not isinstance(parsed, datetime) or parsed.tzinfo is not None
+            ):
+                return value
+        return None
+
     async def check_extraction(self, extraction, event, allowed):
         event_id = event.event_id
         ids = [fact.candidate_id for fact in extraction.facts]
@@ -226,26 +264,29 @@ class Extractor:
             sources = []
             for evidence in candidate.evidence:
                 try:
-                    source = await self.io(self.storage.source, evidence, allowed)
+                    restored_metadata = False
+                    try:
+                        source = await self.io(self.storage.source, evidence, allowed)
+                    except ValueError as error:
+                        if str(error) != "SOURCE_TEXT_REQUIRES_QUOTE" or isinstance(candidate, FactCandidate):
+                            raise
+                        quote = self._metadata_quote(allowed[evidence.event_id], evidence.pointer)
+                        if quote is None:
+                            raise
+                        source = await self.io(
+                            self.storage.source, evidence.model_copy(update={"quote": quote}), allowed,
+                        )
+                        restored_metadata = True
                     if source.quote is None:
-                        original = allowed[source.event_id]
-                        raw = original.model_dump(mode="json")
-                        views = (self.extraction_inputs([original])[0], bounded_data(raw))
-                        try:
-                            visible = all(
-                                encode(pointer_value(view, source.pointer))
-                                == encode(pointer_value(raw, source.pointer))
-                                for view in views
-                            )
-                        except (KeyError, IndexError, TypeError, ValueError):
-                            visible = False
-                        if not visible:
-                            raise ValueError("SOURCE_VALUE_NOT_FULLY_VISIBLE")
+                        self._visible_source_value(allowed[source.event_id], source.pointer)
                     sources.append(source)
                     if source.quote != evidence.quote:
                         self.observer.emit("memory.source_quote_restored", data={
-                            "source_event_id": evidence.event_id, "pointer": evidence.pointer,
-                            "method": "unique_markdown_bold_span",
+                            "source_event_id": evidence.event_id, "pointer": source.pointer,
+                            "method": (
+                                "exact_metadata_value" if restored_metadata
+                                else "unique_markdown_bold_span"
+                            ),
                         })
                 except ValueError as error:
                     raise MemoryValidationError(

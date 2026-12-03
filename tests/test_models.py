@@ -294,11 +294,14 @@ async def test_planner_view_preserves_execution_evidence_and_original_goal():
     request = ModelRequest("planner", "system", "task", {"goal": goal, "repair": {},
         "examples": [{"case_name": "example", "capability_keys": [], "response": {"outcome": "blocked"}}],
         "allowed_capabilities": [{"name": "demo", "timeout_hint": None, "read_only": False}],
+        "current_time_utc": "2026-11-11T00:00:00Z",
     }, {})
     await planner.generate(request)
     assert "把以下要求写进该节点的 instruction" in backend.requests[0].system_instruction
     assert NATURAL_PROSE_INSTRUCTION in backend.requests[0].system_instruction
     sent = backend.requests[0].input_data
+    assert list(sent) == ["examples", "allowed_capabilities", "goal", "repair", "current_time_utc"]
+    assert sent["current_time_utc"] == request.input_data["current_time_utc"]
     assert sent["goal"]["context"] == {
         "timezone": "Asia/Shanghai",
         "constraints": ["Keep the exact date"],

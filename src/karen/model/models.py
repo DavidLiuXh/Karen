@@ -18,10 +18,10 @@ from pydantic import TypeAdapter
 from ..prompt.prompts import RESPONSE_INSTRUCTION
 from .prompts import (
     FINAL_DELIVERY_PLANNING,
-    WEB_TOOL_SELECTION,
     LOCAL_EDIT_PLANNING,
     PLANNER_BINDING_REPAIR,
     PLANNER_RESPONSE_WITHOUT_RECALL,
+    WEB_TOOL_SELECTION,
 )
 
 DEFAULT_OUTPUT_TOKEN_LIMIT = 32768
@@ -174,11 +174,21 @@ class KarenPlannerModel:
                 {key: value for key, value in capability.items() if value is not None}
                 for capability in data["allowed_capabilities"]
             ]
+        # The adapter serializes input keys in insertion order. Keep the stable
+        # catalog and execution rules ahead of the goal, wall clock and repairs.
+        stable = {
+            "allowed_capabilities", "builtin_reducers", "execution_constraints",
+            "dsl_rules_version", "examples",
+        }
+        ordered_data = {
+            **{key: value for key, value in data.items() if key in stable},
+            **{key: value for key, value in data.items() if key not in stable},
+        }
         backend_request = replace(
             request,
             system_instruction=(request.system_instruction + self.web_tool_selection + FINAL_DELIVERY_PLANNING
                                 + LOCAL_EDIT_PLANNING),
-            input_data=data,
+            input_data=ordered_data,
         )
         scope = _binding_repair_scope(data.get("repair"))
         if scope is None:

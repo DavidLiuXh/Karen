@@ -60,6 +60,7 @@ class Karen:
         self.snapshot_deliveries = snapshot_deliveries
         self.recover_deliveries = recover_deliveries
         self.link_run = link_run
+        self.schedule_reminder = None
 
     @asynccontextmanager
     async def _foreground(self):
@@ -168,6 +169,7 @@ class Karen:
         routing=None,
         task_id: str | None = None,
         turn_id: str | None = None,
+        allow_reminder: bool = False,
     ) -> TaskTurn:
         previous_goal = session.goal
         previous_run_id = session.completed_run_id
@@ -245,6 +247,23 @@ class Karen:
                                 ),
                             },
                         )
+                        if (
+                            allow_reminder and not continue_task and routing.schedule_reminder
+                            and self.schedule_reminder is not None
+                        ):
+                            warnings = []
+                            self._capture(session, "user_message", {"content": user_input}, warnings,
+                                          occurred_at=received_at)
+                            reply = await self.schedule_reminder(user_input, received_at)
+                            session = session.model_copy(update={
+                                "reply": reply, "messages": (
+                                    *session.messages, Message(role="user", content=user_input),
+                                    Message(role="assistant", content=reply),
+                                ),
+                            })
+                            outcome["outcome"] = "replied"
+                            input_outcome.update(outcome)
+                            return TaskTurn(session, memory_warnings=tuple(warnings), trace_id=trace_id)
                         turn = await self._advance_turn(
                             session,
                             user_input,

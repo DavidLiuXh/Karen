@@ -236,6 +236,7 @@ SCHEDULE_WEEKLY = "每周{day} {time}"
 SCHEDULE_INTERVAL = "每隔 {minutes:g} 分钟"
 SCHEDULE_BOUND_WORKFLOW = "绑定流程：{workflow_id}（最新启用版本）"
 SCHEDULE_ITEM = "[{schedule_id}] {name}\n规则：{timing}（{timezone}）\n下次触发：{next_time}\n最近执行：{state}；执行任务编号：{task_id}；最近跳过：{skipped}\n执行内容：{prompt}"
+SCHEDULE_REMINDER = "[定时提醒 · {name}]\n{text}"
 SCHEDULE_EVENT = "[定时任务 {schedule_id} · {name}]\n{text}"
 SCHEDULE_START_FAILED = "Karen：定时任务存储无法打开，本次未启动对话。"
 SCHEDULE_STATE_LABELS = {

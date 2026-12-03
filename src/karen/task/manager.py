@@ -151,7 +151,8 @@ class TaskManager:
             raise TaskStorageError("TASK_STORAGE_UNAVAILABLE") from exc
 
     def submit(self, text, session, *, task_id=None, received_at=None, source=None, routing=None,
-               requeue_turn_id=None, resume_run_id=None, bound_workflow_id=None):
+               requeue_turn_id=None, resume_run_id=None, bound_workflow_id=None,
+               allow_reminder=False):
         if self._closed:
             raise ValueError("TASK_MANAGER_CLOSED")
         if not text.strip():
@@ -214,7 +215,10 @@ class TaskManager:
         task.restored_execution = False
         task.current_input = text
         task.runner = asyncio.create_task(
-            self._run(task, session, turn_id, text, received_at, source, routing, resume_run_id)
+            self._run(
+                task, session, turn_id, text, received_at, source, routing, resume_run_id,
+                allow_reminder=allow_reminder,
+            )
         )
 
         def cancelled_before_start(future):
@@ -241,7 +245,10 @@ class TaskManager:
             },
         )
 
-    async def _run(self, task, session, turn_id, text, received_at, source, routing, resume_run_id):
+    async def _run(
+        self, task, session, turn_id, text, received_at, source, routing, resume_run_id,
+        *, allow_reminder=False,
+    ):
         blocked_node = None
         try:
             async with self._slots:
@@ -264,6 +271,7 @@ class TaskManager:
                             continue_task=bool(session.messages or session.questions),
                             task_id=task.task_id, turn_id=turn_id,
                             **({"routing": routing} if routing is not None else {}),
+                            **({"allow_reminder": True} if allow_reminder else {}),
                         )
                 task.turn = turn
                 if task.token.cancelled:

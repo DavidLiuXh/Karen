@@ -39,6 +39,7 @@ class ScheduledTasks:
         self.db = None
         self._lock = None
         self.runner = None
+        self.notification = None
 
     async def start(self):
         if self.db is not None:
@@ -89,9 +90,12 @@ class ScheduledTasks:
 
     def _save(self, entry):
         # Publish in-memory changes only after durable commit in command handlers.
+        excluded = set() if entry.is_reminder else {"is_reminder"}
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO schedules VALUES (?, ?)",
-                            (entry.schedule_id, entry.model_dump_json()))
+            self.db.execute(
+                "INSERT OR REPLACE INTO schedules VALUES (?, ?)",
+                (entry.schedule_id, entry.model_dump_json(exclude=excluded)),
+            )
 
     def _submit(self, entry, now):
         session = self.session.new_request().model_copy(update={"timezone": entry.rule.timezone})
@@ -131,7 +135,11 @@ class ScheduledTasks:
                 })
                 continue
             try:
-                self._launch(entry, now)
+                if entry.is_reminder:
+                    text = self._notify(entry)
+                    self.notification(text)
+                else:
+                    self._launch(entry, now)
             except ValueError as exc:
                 entry.last_task_id = None
                 entry.last_state = "rejected"
@@ -155,13 +163,22 @@ class ScheduledTasks:
     def for_task(self, task_id):
         return self._origins.get(task_id)
 
-    async def _parse(self, text):
+    def _notify(self, entry):
+        if self.notification is None:
+            raise ValueError("SCHEDULE_NOTIFICATION_UNAVAILABLE")
+        entry.last_state = "completed"
+        entry.last_skip = None
+        self._save(entry)
+        self.observer.emit("schedule.notified", data={"schedule_id": entry.schedule_id})
+        return messages.SCHEDULE_REMINDER.format(name=entry.name, text=entry.prompt)
+
+    async def _parse(self, text, *, reference_time=None, reminder=False):
         tokens = text.split()
         if not tokens or tokens == ["list"]:
             return ScheduleCommand(action="list")
         if len(tokens) == 2 and tokens[0] in {"delete", "run"}:
             return ScheduleCommand(action=tokens[0], target=tokens[1])
-        now = self.clock()
+        now = self.clock() if reference_time is None else reference_time
         explicit_ids = {entry.schedule_id for entry in self.entries.values() if entry.schedule_id in text}
         data = {
             "user_input": text,
@@ -171,7 +188,7 @@ class ScheduledTasks:
                 "id": e.schedule_id, "name": e.name, "rule": e.rule.model_dump(mode="json"),
                 **({"prompt": e.prompt} if (e.schedule_id in explicit_ids or (
                     not explicit_ids and e.name.casefold() in text.casefold())) else {}),
-            } for e in self.entries.values()],
+            } for e in self.entries.values()] if not reminder else [],
         }
         if len(json.dumps(data, ensure_ascii=False).encode()) > 256 * 1024:
             raise ValueError("SCHEDULE_CONTEXT_TOO_LARGE")
@@ -182,7 +199,8 @@ class ScheduledTasks:
             for attempt in range(2):
                 try:
                     response = await self.model.generate(ModelRequest(
-                        role="schedule_command", system_instruction=prompts.SYSTEM,
+                        role="schedule_command",
+                        system_instruction=prompts.SYSTEM + (prompts.REMINDER if reminder else ""),
                         task_instruction=prompts.PARSE, input_data=data,
                         output_schema=ScheduleCommand.model_json_schema(),
                         timeout_seconds=max(0.01, deadline - asyncio.get_running_loop().time()),
@@ -240,19 +258,27 @@ class ScheduledTasks:
         if not parts or parts[0] != "/schedule":
             return None
         body = parts[1] if len(parts) > 1 else ""
-        if self.db is None:
+        return await self._apply_request(body.strip())
+
+    async def create_reminder(self, text, received_at):
+        return await self._apply_request(text, reminder=True, reference_time=received_at)
+
+    async def _apply_request(self, body, *, reminder=False, reference_time=None):
+        if self.db is None or (reminder and self.notification is None):
             return messages.SCHEDULE_UNAVAILABLE
         if len(body.encode()) > 16384:
             return messages.SCHEDULE_FAILED.format(code="SCHEDULE_INPUT_TOO_LARGE")
         try:
-            parsed = await self._parse(body.strip())
-            return self.apply(parsed)
+            parsed = await self._parse(body, reference_time=reference_time, reminder=reminder)
+            if reminder and parsed.action not in {"create", "clarify"}:
+                raise ValueError("SCHEDULE_INVALID_REMINDER")
+            return self.apply(parsed, is_reminder=reminder)
         except (ValidationError, ModelCallError, TimeoutError, ValueError, ZoneInfoNotFoundError) as exc:
             code = exc.code if isinstance(exc, ModelCallError) else (
                 str(exc) if type(exc) is ValueError else type(exc).__name__)
             return messages.SCHEDULE_ERRORS.get(code, messages.SCHEDULE_FAILED.format(code=code))
 
-    def apply(self, command):
+    def apply(self, command, *, is_reminder=False):
         now = self.clock()
         if command.action == "clarify":
             return messages.SCHEDULE_CLARIFY.format(question=command.question)
@@ -265,7 +291,8 @@ class ScheduledTasks:
             if next_run is None:
                 raise ValueError("SCHEDULE_PAST_TIME")
             entry = ScheduledTask(schedule_id=uuid4().hex[:8], name=command.name,
-                                  prompt=command.prompt, rule=command.rule, next_run=next_run)
+                                  prompt=command.prompt, rule=command.rule, next_run=next_run,
+                                  is_reminder=is_reminder)
             while entry.schedule_id in self.entries:
                 entry.schedule_id = uuid4().hex[:8]
             self._save(entry)
@@ -280,6 +307,8 @@ class ScheduledTasks:
             self.observer.emit("schedule.deleted", data={"schedule_id": entry.schedule_id})
             return messages.SCHEDULE_DELETED.format(schedule_id=entry.schedule_id)
         if command.action == "run":
+            if entry.is_reminder:
+                return self._notify(entry)
             if self._busy(entry):
                 raise ValueError("SCHEDULE_BUSY")
             task = self._launch(entry, now)

@@ -13,7 +13,7 @@ async def run_console(
     manager, session, *, read_input, display, json_output=False, schedules=None,
     on_task_accepted=None, on_task_finished=None, display_task=None, on_focus_changed=None,
 ):
-    interaction = TaskInteraction(manager, session)
+    interaction = TaskInteraction(manager, session, allow_reminders=schedules is not None)
     exit_code = 0
 
     async def deliver():
@@ -96,6 +96,8 @@ async def run_console(
                 display(text)
 
         if schedules is not None:
+            schedules.notification = notice
+            manager.agent.schedule_reminder = schedules.create_reminder
             try:
                 await schedules.start()
             except (OSError, ValueError, sqlite3.Error):

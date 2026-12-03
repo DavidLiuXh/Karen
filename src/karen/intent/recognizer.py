@@ -116,6 +116,7 @@ class InputRouting(IntentContract):
     task_relation: Literal["new", "continue"]
     reason: Text = Field(max_length=1000)
     capability_question: bool = False
+    schedule_reminder: bool = False
 
     @model_validator(mode="after")
     def valid_routing(self):
@@ -127,6 +128,11 @@ class InputRouting(IntentContract):
             raise ValueError("cancel must refer to a pending task")
         if self.capability_question and (self.handling != "respond" or self.input_types != ["question"]):
             raise ValueError("Capability questions must be direct questions")
+        if self.schedule_reminder and (
+            self.input_types != ["task_request"] or self.handling != "assess"
+            or self.task_relation != "new"
+        ):
+            raise ValueError("A reminder must be an independent task request")
         if "task_request" in self.input_types and self.handling != "assess":
             raise ValueError("task requests must be assessed before execution")
         return self

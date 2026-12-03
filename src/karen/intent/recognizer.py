@@ -486,7 +486,10 @@ class IntentRecognizer:
                 CLARITY_SYSTEM_INSTRUCTION
                 + MEMORY_CONTEXT_INSTRUCTION
             ),
-            task_instruction=CLARITY_TASK_INSTRUCTION,
+            task_instruction=CLARITY_TASK_INSTRUCTION + (
+                prompt_text.QUESTION_STATE_INSTRUCTION if state["session"].clarification_items
+                else prompt_text.NEW_QUESTIONS_INSTRUCTION
+            ),
             input_data={
                 key: value
                 for key, value in self._model_inputs(state).items()
@@ -1060,6 +1063,7 @@ class IntentRecognizer:
                 replace(
                     request,
                     role="intent_response_review",
+                    system_instruction=prompt_text.DIRECT_RESPONSE_REVIEW_SYSTEM_INSTRUCTION,
                     task_instruction=DIRECT_RESPONSE_REVIEW_INSTRUCTION,
                     input_data={"original_input": inputs, "draft": assessment.model_dump(mode="json")},
                     timeout_seconds=max(0, deadline - loop.time()),

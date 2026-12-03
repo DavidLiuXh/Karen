@@ -576,6 +576,7 @@ async def test_external_history_anchors_exclude_sources_from_current_task(memory
     assert result.related_request_ids == ["old-task"]
     assert all(m["request_id"] != "current-task" for m in result.history.messages)
     rank_request = next(r for r in model.requests if r.role == "memory_rerank")
+    assert "候选不足以唯一关联" in rank_request.task_instruction
     assert all(
         e["request_id"] != "current-task" for e in rank_request.input_data["history_candidates"]
     )
@@ -1864,6 +1865,8 @@ async def test_processing_diagnostics_do_not_crowd_out_memory_evidence(memory):
     assert result.m1[0].memory.verification_reason == "核验过程" * 10000
     requests = [r for r in backend.requests if r.role == "memory_rerank"]
     assert "verification_reason" not in requests[-1].input_data["memories"][0]
+    assert "history_status=none" in requests[-1].task_instruction
+    assert "候选不足以唯一关联" not in requests[-1].task_instruction
 
 
 async def test_large_processing_payloads_do_not_remove_coarse_recall_candidates(memory):

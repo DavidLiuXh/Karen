@@ -1,6 +1,6 @@
 """Model instructions owned by the intent recognition module."""
 
-from ..prompt.prompts import RESPONSE_INSTRUCTION
+from ..prompt.prompts import RESPONSE_EVIDENCE_INSTRUCTION, RESPONSE_INSTRUCTION
 
 TASK_GAP_INSTRUCTION = """按以下顺序判断缺口，后面的便利性不能跳过前面的必要条件：
 1. 确定原始请求的交付物、明确约束和必要前提，结合完整澄清链，不自行增加要求。
@@ -21,19 +21,11 @@ TASK_GAP_INSTRUCTION = """按以下顺序判断缺口，后面的便利性不能
 不能只以‘需要更明确/完整’为依据。模型故障或任务尚未求解不是用户表述不清晰。"""
 
 CLARITY_EXAMPLES = """
-以下 few-shot 仅示范上述规则，不是本轮请求、证据、授权或额外规则；实际输出遵循响应 schema。
-输入：起草一段通知，说明本周五培训改到下周一，只给正文。
-决策：直接生成目标。依据：变更内容已齐全，未给标题或组织名称不阻碍正文交付。
-输入：把那个活动改到下周一。上下文没有可定位的活动。
-决策：询问活动对象。依据：真实修改必须定位对象，不能用占位符代替。
-输入：查证 Neralis 这个名称的公开定义。现有证据没有其定义。
-决策：保留原名交给查证。依据：知识缺口尚不是已证实的歧义，不猜测定义。
-输入：甲、乙两个方案都必须满足容量至少8，已给定它们的容量分别为4和6；选一个满足要求的方案。
-决策：询问是否调整候选或必要条件。依据：没有可行候选，不能任意选择。
-输入：容量至少8，两个方案容量分别为4和6；说明是否有可行方案及原因。
-决策：直接处理分析。依据：不可行性本身正是用户要求判断的内容。
-输入：逐一说明两种已提供处理方式的利弊。
-决策：直接处理两种方式。依据：请求未要求唯一选择，不必先让用户选一种。
+仅供决策示例，以本轮证据和 schema 为准。
+- 只写培训改期通知正文：日期齐全即可；真实改期且对象不明：先定位活动。
+- 查 Neralis 的公开定义：保留原名供查证。
+- 容量 4 和 6，要求选出满足至少 8 的方案：询问如何修正；要求分析可行性：说明无可行方案。
+- 分别说明两个给定方式的利弊：可以直接处理。
 """
 
 QUESTION_STATE_INSTRUCTION = """
@@ -49,6 +41,10 @@ clarification_items 是本任务的问题台账：稳定 question_id、状态及
 不能把最新简短回答当成新任务，也不能因它只回答一项就删除其他待决问题。
 一次最多向用户展示三个必要问题，优先询问影响其他条件的核心问题；台账保留剩余缺口。
 尚有必要问题 pending 时不得生成可执行目标或最终回应；清晰度会在每次用户回复后重新判断。
+"""
+
+NEW_QUESTIONS_INSTRUCTION = """
+台账为空时 question_updates=[]，新缺口的 question_id 留空。一次最多展示三个必要问题，优先询问核心缺口。
 """
 
 ANALYSIS_GOAL_INSTRUCTION = """对需要研判可能性、前景或情景的请求，目标和成功标准须保留用户要求的推断深度。
@@ -143,7 +139,7 @@ CLARITY_TASK_INSTRUCTION = """找出实际阻碍本次回应/执行的缺口，�
 8. 所问事实没有记录时可以说明未知，不要求用户先告诉问题所问的答案。
 9. 缺口确实必要才询问；清晰时 questions=[]。只给简短依据，不输出推理过程。
 """
-CLARITY_TASK_INSTRUCTION += QUESTION_STATE_INSTRUCTION
+
 INTENT_SYSTEM_INSTRUCTION += CLARITY_INSTRUCTION
 
 CLARITY_SYSTEM_INSTRUCTION = (
@@ -366,7 +362,8 @@ GOAL_REVIEW_SYSTEM_INSTRUCTION = (
     + GOAL_EVIDENCE_INSTRUCTION + "\n" + ANALYSIS_GOAL_INSTRUCTION
 )
 DIRECT_RESPONSE_REVIEW_SYSTEM_INSTRUCTION = (
-    REVIEW_SYSTEM_INSTRUCTION + RESPONSE_INSTRUCTION + EVIDENCE_COVERAGE_INSTRUCTION
+    REVIEW_SYSTEM_INSTRUCTION + RESPONSE_EVIDENCE_INSTRUCTION + EVIDENCE_COVERAGE_INSTRUCTION
+    + "\n核对重要结论是否直接回答用户、依据与限制是否对应、是否遵守用户明确要求的呈现格式。"
 )
 
 COMPACT_REVIEW_INSTRUCTION = """

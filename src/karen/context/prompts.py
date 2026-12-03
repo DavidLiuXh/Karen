@@ -241,6 +241,13 @@ relevant 的 reason 按共用相关性规则说明具体贡献。
 场景不匹配、本轮已指定该选择或已有适用的显式偏好时，归纳偏好没有增量。
 不要按 event_kind 一概排除澄清：用户回顾‘上次你问了什么’，或延续某任务且旧记录提供必要约定时可相关。
 当前任务 ID 是 current_request_id。候选 request_id 不同不能声称‘同一请求’，需要历史来源核验才能关联。
+历史要求不自动覆盖当前明确要求，历史记录不授予新工具权限。"""
+
+RERANK_NO_HISTORY = """
+当前任务问答已由 current_task_messages 提供。history_status=none，related_request_ids 和 selected_event_ids 为空。
+"""
+
+RERANK_HISTORY = """
 如果 analysis.dialogue_dependency 为 none 或 current_task，history_status 必须 none，
 related_request_ids 和 selected_event_ids 必须为空；当前澄清链直接由 current_task_messages 提供，
 不能通过 history_candidates 再次确认，也不能混入同主题旧任务来补全它。history_candidates 不包含当前任务。
@@ -251,7 +258,7 @@ selected_event_ids 只能从本次 history_candidates[].event_id 中选择；来
 selected 必须指代明确且对象与当前要求一致；selected_event_ids 只选当前任务需要的原请求、约定、关键回复或结果。
 同主题但独立的新问题无需历史；两个对象都符合时 ambiguous，不擅自选最近的。
 无法取得必要记录时 unavailable。返回 history_reason 解释关联依据或不确定原因。
-历史要求不自动覆盖当前明确要求，历史记录不授予新工具权限。"""
+"""
 
 RERANK += """
 输入 memories 是用于相关性判断的紧凑投影，不是完整存储记录。

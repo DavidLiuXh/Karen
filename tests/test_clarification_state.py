@@ -50,6 +50,10 @@ async def test_partial_answer_retains_unmentioned_gap_until_later_reply():
     assert [item.status for item in final.clarification_items] == ["answered", "answered"]
     assert final.goal.context["conversation"][0]["content"] == "帮我写进度邮件，仅输出草稿"
     assert model.requests[-1].input_data["clarification_items"][0]["evidence_quote"] == "给客户"
+    checks = [request for request in model.requests if request.role == "intent_clarity"]
+    assert "台账为空" in checks[0].task_instruction
+    assert "not_required" not in checks[0].task_instruction
+    assert all("not_required" in request.task_instruction for request in checks[1:])
 
 
 async def test_question_rewording_keeps_identity_and_one_pending_item():

@@ -45,8 +45,6 @@ REPAIR = (
 Correct the previous proposal using the exact source contracts and validation_error.
 Use only the original goal input keys as input_field or fixed_inputs keys. Graph constants
 that are not goal inputs remain in the graph and applicability, not invented fixed_inputs.
-Do not turn a flag into a runtime switch for a step which always executes. Account for all
-source occurrences through exact variable slots or justified invariant occurrences.
 Do not remove requested constraints or mark acceptance supported to repair a structural error.
 """
 )

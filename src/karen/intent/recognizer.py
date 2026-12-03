@@ -34,7 +34,6 @@ from ..observability import Observer
 from ..prompt.prompts import RESPONSE_INSTRUCTION
 from . import prompts as prompt_text
 from .prompts import (
-    CLARITY_INSTRUCTION,
     CLARITY_REVIEW_INSTRUCTION,
     CLARITY_SYSTEM_INSTRUCTION,
     CLARITY_TASK_INSTRUCTION,
@@ -755,7 +754,9 @@ class IntentRecognizer:
         with self.observer.span("intent.classify"):
             request = ModelRequest(
                 role="intent_router",
-                system_instruction=ROUTING_INSTRUCTION,
+                system_instruction=ROUTING_INSTRUCTION + (
+                    prompt_text.CAPABILITY_ROUTING_INSTRUCTION if self.capabilities is not None else ""
+                ),
                 task_instruction=prompt_text.ROUTING_TASK_INSTRUCTION,
                 input_data={
                     "text": message.content,
@@ -1049,7 +1050,7 @@ class IntentRecognizer:
         request = ModelRequest(
             role="intent_response",
             system_instruction=DIRECT_RESPONSE_INSTRUCTION,
-            task_instruction=prompt_text.DIRECT_RESPONSE_TASK_INSTRUCTION + CLARITY_INSTRUCTION,
+            task_instruction=prompt_text.DIRECT_RESPONSE_TASK_INSTRUCTION,
             input_data=inputs,
             output_schema=DirectAssessment.model_json_schema(),
             timeout_seconds=INTENT_STAGE_TIMEOUT_SECONDS,

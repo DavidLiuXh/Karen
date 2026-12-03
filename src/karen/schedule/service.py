@@ -230,7 +230,7 @@ class ScheduledTasks:
                 try:
                     response = await self.model.generate(ModelRequest(
                         role="schedule_command",
-                        system_instruction=prompts.SYSTEM + (prompts.REMINDER if reminder else ""),
+                        system_instruction=prompts.REMINDER if reminder else prompts.SYSTEM,
                         task_instruction=prompts.PARSE, input_data=data,
                         output_schema=ScheduleCommand.model_json_schema(),
                         timeout_seconds=max(0.01, deadline - asyncio.get_running_loop().time()),

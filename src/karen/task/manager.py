@@ -11,6 +11,7 @@ from uuid import uuid4
 from dynamic_graph import CancellationToken
 from dynamic_graph.execution.errors import RunFailure
 
+from ..context.todos import TODO_USER_INPUT
 from ..intent import IntentSession
 from ..intent.recognizer import Message
 from ..message import messages
@@ -151,7 +152,7 @@ class TaskManager:
             raise TaskStorageError("TASK_STORAGE_UNAVAILABLE") from exc
 
     def submit(self, text, session, *, task_id=None, received_at=None, source=None, routing=None,
-               requeue_turn_id=None, resume_run_id=None, bound_workflow_id=None,
+               requeue_turn_id=None, resume_run_id=None, bound_workflow_id=None, new_task_id=None,
                allow_reminder=False):
         if self._closed:
             raise ValueError("TASK_MANAGER_CLOSED")
@@ -159,8 +160,12 @@ class TaskManager:
             raise ValueError("EMPTY_TASK_INPUT")
         if sum(t.state == "queued" for t in self.tasks.values()) >= 32:
             raise ValueError("TASK_QUEUE_FULL")
+        if task_id is not None and new_task_id is not None:
+            raise ValueError("CONFLICTING_TASK_IDS")
         if task_id is None:
-            task_id = uuid4().hex[:8]
+            if new_task_id is not None and new_task_id in self.tasks:
+                raise ValueError("TASK_ID_ALREADY_EXISTS")
+            task_id = new_task_id or uuid4().hex[:8]
             while task_id in self.tasks:
                 task_id = uuid4().hex[:8]
             task = ManagedTask(
@@ -217,6 +222,7 @@ class TaskManager:
         task.runner = asyncio.create_task(
             self._run(
                 task, session, turn_id, text, received_at, source, routing, resume_run_id,
+                capture_todo=source == TODO_USER_INPUT and requeue_turn_id is None,
                 allow_reminder=allow_reminder,
             )
         )
@@ -247,7 +253,7 @@ class TaskManager:
 
     async def _run(
         self, task, session, turn_id, text, received_at, source, routing, resume_run_id,
-        *, allow_reminder=False,
+        *, capture_todo=False, allow_reminder=False,
     ):
         blocked_node = None
         try:
@@ -271,6 +277,7 @@ class TaskManager:
                             continue_task=bool(session.messages or session.questions),
                             task_id=task.task_id, turn_id=turn_id,
                             **({"routing": routing} if routing is not None else {}),
+                            **({"capture_todo": True} if capture_todo else {}),
                             **({"allow_reminder": True} if allow_reminder else {}),
                         )
                 task.turn = turn

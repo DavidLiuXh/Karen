@@ -15,6 +15,7 @@ from .capabilities import all_capabilities_policy
 from .context import ContextEvent, ContextMemory, RecallQuery, RecallResult
 from .context.contracts import History, MemoryError, recall_decision_context
 from .context.retrieval import fit_history_messages
+from .context.todos import TODO_CAPTURE
 from .intent import IntentRecognizer, IntentSession
 from .observability import Observer
 from .observability.viewer import TraceStore
@@ -169,6 +170,7 @@ class Karen:
         routing=None,
         task_id: str | None = None,
         turn_id: str | None = None,
+        capture_todo: bool = False,
         allow_reminder: bool = False,
     ) -> TaskTurn:
         previous_goal = session.goal
@@ -178,6 +180,9 @@ class Karen:
         from .intent.recognizer import Message
 
         Message(role="user", content=user_input)
+        input_payload = {"content": user_input}
+        if capture_todo:
+            input_payload[TODO_CAPTURE] = True
         received_at = received_at or datetime.now(UTC)
         if received_at.tzinfo is None or received_at.utcoffset() is None:
             raise ValueError("received_at must be timezone-aware")
@@ -215,7 +220,7 @@ class Karen:
                             self._capture(
                                 session,
                                 "user_message",
-                                {"content": user_input},
+                                input_payload,
                                 [],
                                 occurred_at=received_at,
                             )
@@ -252,9 +257,11 @@ class Karen:
                             and self.schedule_reminder is not None
                         ):
                             warnings = []
-                            self._capture(session, "user_message", {"content": user_input}, warnings,
+                            self._capture(session, "user_message", input_payload, warnings,
                                           occurred_at=received_at)
-                            reply = await self.schedule_reminder(user_input, received_at)
+                            reply = await self.schedule_reminder(
+                                user_input, received_at, request_id=session.request_id,
+                            )
                             session = session.model_copy(update={
                                 "reply": reply, "messages": (
                                     *session.messages, Message(role="user", content=user_input),
@@ -274,6 +281,7 @@ class Karen:
                             bound_task_id=task_id if continue_task else None,
                             previous_goal=previous_goal,
                             previous_run_id=previous_run_id,
+                            input_payload=input_payload,
                             task_id=task_id,
                             turn_id=turn_id,
                         )
@@ -337,6 +345,7 @@ class Karen:
         trace_id,
         received_at,
         *,
+        input_payload,
         bound_task_id=None,
         previous_goal=None,
         previous_run_id=None,
@@ -345,7 +354,8 @@ class Karen:
     ):
         warnings, recalled = [], None
         receipt = self._capture(
-            session, "user_message", {"content": user_input}, warnings, occurred_at=received_at
+            session, "user_message", input_payload, warnings,
+            occurred_at=received_at,
         )
         if (
             self.workflows is not None

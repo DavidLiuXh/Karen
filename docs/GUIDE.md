@@ -4,7 +4,7 @@ English | [简体中文](GUIDE_cn.md)
 
 Karen is a personal agent that understands what you want to do, retrieves relevant memories, turns requests into goals with success criteria, and uses tools to carry them out.
 
-Our aim is to build a Personal Agent that understands its user, proactively identifies problems, and moves work forward. **The current version supports user-initiated conversations, contextual memory, task execution, scheduled tasks, reusable workflows, and observability. Proactive task discovery and pausing execution for user confirmation are not yet implemented.**
+Our aim is to build a Personal Agent that understands its user, proactively identifies problems, and moves work forward. **The current version supports user-initiated conversations, contextual memory, task execution, scheduled tasks, reusable workflows, and observability. The terminal can optionally detect explicit commitments in new conversations and offer daily reminders for user confirmation. General approval during execution is still pending.**
 
 ## Why build Karen?
 

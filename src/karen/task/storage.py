@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
 from ..intent import IntentSession
+from ..message import messages
 from ..model.response import FILE_WRITE_CAPABILITIES, committed_file_operations
 
 MAX_FILE_BYTES = 1_048_576
@@ -100,6 +101,16 @@ class TaskStore:
         return self.db.execute(
             "SELECT * FROM task_turns WHERE task_id=? ORDER BY turn_no", (task_id,)
         )
+
+    def reminder_request_id(self, schedule_id):
+        prefix = f"{messages.SCHEDULE_CREATED}\n[{schedule_id}] "
+        rows = self.db.execute("""
+            SELECT json_extract(session,'$.request_id') FROM tasks
+            WHERE json_extract(session,'$.routing.schedule_reminder')=1
+              AND substr(json_extract(session,'$.reply'),1,length(?))=?
+            LIMIT 2
+        """, (prefix, prefix)).fetchall()
+        return rows[0][0] if len(rows) == 1 else None
 
     def latest_turn(self, task_id):
         return self.db.execute("""

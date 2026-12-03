@@ -40,6 +40,7 @@ class ScheduledTasks:
         self._lock = None
         self.runner = None
         self.notification = None
+        self.close_reminder_todo = None
 
     async def start(self):
         if self.db is not None:
@@ -69,6 +70,7 @@ class ScheduledTasks:
                 if entry.next_run is not None and entry.next_run <= now:
                     entry.next_run = entry.rule.next_after(now, previous=entry.next_run)
                     entry.last_skip = "missed"
+                self._restore_reminder_todo(entry)
                 self._save(entry)
             self.runner = asyncio.create_task(self._run(), name="karen-schedules")
         except BaseException:
@@ -90,7 +92,10 @@ class ScheduledTasks:
 
     def _save(self, entry):
         # Publish in-memory changes only after durable commit in command handlers.
-        excluded = set() if entry.is_reminder else {"is_reminder"}
+        excluded = {
+            field for field in ("is_reminder", "reminder_request_id", "reminder_fired")
+            if not getattr(entry, field)
+        }
         with self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO schedules VALUES (?, ?)",
@@ -138,6 +143,10 @@ class ScheduledTasks:
                 if entry.is_reminder:
                     text = self._notify(entry)
                     self.notification(text)
+                    if entry.rule.kind == "once":
+                        entry.reminder_fired = True
+                        self._save(entry)
+                        self._dismiss_reminder_todo(entry)
                 else:
                     self._launch(entry, now)
             except ValueError as exc:
@@ -162,6 +171,27 @@ class ScheduledTasks:
 
     def for_task(self, task_id):
         return self._origins.get(task_id)
+
+    def _restore_reminder_todo(self, entry):
+        if self.close_reminder_todo is None or not entry.is_reminder:
+            return
+        if entry.reminder_request_id is None and self.manager.store is not None:
+            entry.reminder_request_id = self.manager.store.reminder_request_id(entry.schedule_id)
+            if (
+                entry.reminder_request_id and entry.rule.kind == "once"
+                and entry.next_run is None and entry.last_state == "completed" and entry.last_skip is None
+            ):
+                entry.reminder_fired = True
+        if entry.reminder_fired:
+            self._dismiss_reminder_todo(entry)
+
+    def _dismiss_reminder_todo(self, entry):
+        if self.close_reminder_todo is not None and entry.reminder_request_id:
+            try:
+                self.close_reminder_todo(entry.reminder_request_id)
+            except (OSError, sqlite3.Error):
+                self.observer.emit("schedule.todo_dismiss_failed", status="failed",
+                                   data={"schedule_id": entry.schedule_id})
 
     def _notify(self, entry):
         if self.notification is None:
@@ -260,10 +290,13 @@ class ScheduledTasks:
         body = parts[1] if len(parts) > 1 else ""
         return await self._apply_request(body.strip())
 
-    async def create_reminder(self, text, received_at):
-        return await self._apply_request(text, reminder=True, reference_time=received_at)
+    async def create_reminder(self, text, received_at, *, request_id=None):
+        return await self._apply_request(
+            text, reminder=True, reference_time=received_at, reminder_request_id=request_id,
+        )
 
-    async def _apply_request(self, body, *, reminder=False, reference_time=None):
+    async def _apply_request(self, body, *, reminder=False, reference_time=None,
+                             reminder_request_id=None):
         if self.db is None or (reminder and self.notification is None):
             return messages.SCHEDULE_UNAVAILABLE
         if len(body.encode()) > 16384:
@@ -272,13 +305,13 @@ class ScheduledTasks:
             parsed = await self._parse(body, reference_time=reference_time, reminder=reminder)
             if reminder and parsed.action not in {"create", "clarify"}:
                 raise ValueError("SCHEDULE_INVALID_REMINDER")
-            return self.apply(parsed, is_reminder=reminder)
+            return self.apply(parsed, is_reminder=reminder, reminder_request_id=reminder_request_id)
         except (ValidationError, ModelCallError, TimeoutError, ValueError, ZoneInfoNotFoundError) as exc:
             code = exc.code if isinstance(exc, ModelCallError) else (
                 str(exc) if type(exc) is ValueError else type(exc).__name__)
             return messages.SCHEDULE_ERRORS.get(code, messages.SCHEDULE_FAILED.format(code=code))
 
-    def apply(self, command, *, is_reminder=False):
+    def apply(self, command, *, is_reminder=False, reminder_request_id=None):
         now = self.clock()
         if command.action == "clarify":
             return messages.SCHEDULE_CLARIFY.format(question=command.question)
@@ -292,7 +325,7 @@ class ScheduledTasks:
                 raise ValueError("SCHEDULE_PAST_TIME")
             entry = ScheduledTask(schedule_id=uuid4().hex[:8], name=command.name,
                                   prompt=command.prompt, rule=command.rule, next_run=next_run,
-                                  is_reminder=is_reminder)
+                                  is_reminder=is_reminder, reminder_request_id=reminder_request_id)
             while entry.schedule_id in self.entries:
                 entry.schedule_id = uuid4().hex[:8]
             self._save(entry)

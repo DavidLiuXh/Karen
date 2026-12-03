@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 from datetime import date, datetime
 from typing import TypedDict
+from zoneinfo import ZoneInfo
 
 from dynamic_graph.models.client import (
     ModelCallError,
@@ -29,6 +30,14 @@ from .contracts import (
 )
 from .prompts import EXTRACT, MEMORY_SYSTEM, PROMPT_VERSION, REPAIR, VERIFY
 from .storage import Storage, digest, encode, pointer_value, stable_id
+from .todos import (
+    TodoBatchExtraction,
+    TodoExtraction,
+    TodoStore,
+    captures_todos,
+    preserve_relative_summary_dates,
+    quote_offset,
+)
 
 EXTRACTION_WINDOW = 12
 PREFERENCE_HISTORY_LIMIT = 8
@@ -300,7 +309,32 @@ class Extractor:
                 eligible.append(candidate)
             elif not isinstance(candidate, FactCandidate):
                 summaries.append(candidate)
+        todos = [
+            change for change in getattr(extraction, "todos", ())
+            if quote_offset(event, change) is not None
+        ]
+        if todos:
+            summaries = [
+                summary.model_copy(update={
+                    "text": preserve_relative_summary_dates(
+                        summary.text, event.payload["content"], todos,
+                    ),
+                })
+                for summary in summaries
+            ]
+            return TodoExtraction(facts=eligible, summaries=summaries, todos=todos)
         return Extraction(facts=eligible, summaries=summaries)
+
+    async def todo_inputs(self, inputs, events):
+        dates = {
+            event.event_id: event.occurred_at.astimezone(ZoneInfo(event.timezone)).date().isoformat()
+            for event in events if captures_todos(event)
+        }
+        if not dates:
+            return False
+        inputs["todo_local_dates"] = dates
+        inputs["open_todo_titles"] = await self.io(TodoStore(self.storage).titles)
+        return True
 
     async def extract_batch(self, event):
         event_ids = await self.io(self.storage.batch_events, event, EXTRACTION_WINDOW)
@@ -334,11 +368,12 @@ class Extractor:
                 for entry in batch.events
             }
 
+        inputs = {"new_event_ids": event_ids, "events": self.extraction_inputs(events.values())}
+        capture = await self.todo_inputs(inputs, (events[event_id] for event_id in event_ids))
         try:
             extractions, name = await self.call(
-                "memory_extract", prompt_text.EXTRACT_BATCH,
-                {"new_event_ids": event_ids, "events": self.extraction_inputs(events.values())},
-                BatchExtraction, validate=validate,
+                "memory_extract", prompt_text.EXTRACT_BATCH + (prompt_text.EXTRACT_TODOS if capture else ""),
+                inputs, TodoBatchExtraction if capture else BatchExtraction, validate=validate,
             )
         except ModelCallError as error:
             if error.code not in {"MODEL_RESPONSE_INVALID", "MODEL_RESPONSE_TRUNCATED"}:
@@ -364,7 +399,9 @@ class Extractor:
         for row in rows:
             old = await self.io(self.storage.load_event, row["event_id"])
             allowed[old.event_id] = old
-        inputs = self.extraction_inputs(allowed.values())
+        inputs = {"new_event_id": event_id, "events": self.extraction_inputs(allowed.values())}
+        capture = captures_todos(event)
+        schema = TodoExtraction if capture else Extraction
         job = await self.io(self.storage.job, event_id)
         import json
 
@@ -377,17 +414,18 @@ class Extractor:
         if job["extraction"]:
             try:
                 extraction = await checked_extraction(
-                    Extraction.model_validate_json(job["extraction"])
+                    schema.model_validate_json(job["extraction"])
                 )
             except ValueError:
                 # Older/invalid cached output is not evidence and must be regenerated.
                 await self.io(self.storage.update_job, event_id, extraction=None, verification=None)
         if extraction is None:
+            await self.todo_inputs(inputs, [event])
             extraction, name = await self.call(
                 "memory_extract",
-                EXTRACT,
-                {"new_event_id": event_id, "events": inputs},
-                Extraction,
+                EXTRACT + (prompt_text.EXTRACT_TODOS if capture else ""),
+                inputs,
+                schema,
                 validate=checked_extraction,
             )
             info["extractor"] = name
@@ -509,7 +547,11 @@ class Extractor:
 
     async def commit(self, state):
         changed = await self.io(self.build_changes, state)
-        await self.io(self.storage.commit_memories, state["event_id"], changed, state["revision"])
+        await self.io(
+            self.storage.commit_memories, state["event_id"], changed, state["revision"],
+            todo_event=state["allowed_events"][state["event_id"]],
+            todo_changes=getattr(state["extraction"], "todos", ()),
+        )
         return {"committed_memory_ids": [m.memory_id for m in changed]}
 
     def build_changes(self, state):

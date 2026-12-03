@@ -99,6 +99,9 @@ class ScheduledTask(BaseModel):
     prompt: str
     rule: ScheduleRule
     next_run: datetime | None
+    is_reminder: bool = False
+    reminder_request_id: str | None = None
+    reminder_fired: bool = False
     last_task_id: str | None = None
     last_state: str = "not_run"
     last_skip: str | None = None

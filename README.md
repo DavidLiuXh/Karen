@@ -155,6 +155,8 @@ Follow-ups retain the task ID and its conversation. Independent topics start iso
 
 Schedules persist across restarts, but **trigger only while Karen is running**. Missed occurrences are not replayed.
 
+Start Karen with `uv run --env-file .env karen --proactive-todos` to capture explicit commitments from new terminal conversations. Karen shows up to five suggestions after 09:00 local time, including on the first startup after 09:00. Use `/todo` to list open items, `/todo accept ID` to submit one as a task, `/todo done ID` to mark it complete, or `/todo dismiss ID` to stop reminders.
+
 Gmail read-only access is available with [separate OAuth configuration](docs/GMAIL.md); continuous new-mail monitoring is not implemented yet.
 
 ## See the work

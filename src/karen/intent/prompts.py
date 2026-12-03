@@ -221,6 +221,10 @@ input_types 可同时包含多个类型：information=个人信息、偏好或�
 question=问题咨询；task_request=需要完成工作、外部查询或交付物的请求；
 task_control=补充、纠正当前任务，或取消其待澄清轮次。事实变化告知不自动是任务控制。
 不靠问号或关键词决定路由；混合输入保留全部意图，由所需工作决定 handling。
+只有本轮明确要求 Karen 将来在当前渠道提醒用户，且本轮只要求提醒、无需查询或执行其他工作，
+才设置 schedule_reminder=true、input_types=["task_request"]、handling=assess、task_relation=new。
+提醒时间或内容缺失仍可标记。含“提醒”的事实告知、即时提示、能力问题、转述或引用、
+改动已有定时任务、要求在外部渠道通知他人及混合任务均不标记。
 handling=respond：纯信息告知、交流，或可根据本轮信息/相关记忆直接回答的事实读取、解释与简单推导。
 个人事实告知不是‘写入数据库’执行任务；记忆提取与持久化由 Karen 后台独立处理。
 handling=assess：任务请求、需要外部信息或操作的咨询、复杂交付物，及待澄清任务的必要补充/纠正。

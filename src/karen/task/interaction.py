@@ -12,8 +12,9 @@ from .storage import TaskStorageError
 
 
 class TaskInteraction:
-    def __init__(self, manager, session):
+    def __init__(self, manager, session, *, allow_reminders=False):
         self.manager, self.session = manager, session
+        self.allow_reminders = allow_reminders
         self.focus = None
         self.explicit_focus = False
         self.pending = None
@@ -198,6 +199,7 @@ class TaskInteraction:
             task = self.manager.submit(
                 text, self.session, task_id=target, received_at=received_at, source=source,
                 routing=routing, requeue_turn_id=requeue_turn_id, resume_run_id=resume_run_id,
+                **({"allow_reminder": True} if self.allow_reminders and target is None else {}),
             )
         except KeyError:
             return messages.TASK_UNKNOWN

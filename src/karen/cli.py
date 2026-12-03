@@ -57,6 +57,7 @@ from .task.terminal_rendering import (
     render_notice,
     render_reply,
 )
+from .task.todos import TodoConsole
 from .tools.deepseek_web import (
     deepseek_fetch_search_results_tool,
     deepseek_search_followup_tool,
@@ -339,6 +340,7 @@ async def converse(
     wechat: bool = False, cli: bool = False, use_glow: bool = False,
     max_concurrent_tasks: int = DEFAULT_MAX_CONCURRENT_TASKS,
     match_workflows: bool = False,
+    proactive_todos: bool = False,
 ) -> int:
     try:
         session = IntentSession(timezone=timezone) if timezone is not None else IntentSession()
@@ -463,6 +465,7 @@ async def converse(
                 create_agent(engine, task_store), max_concurrent=max_concurrent_tasks,
                 observer=observer, store=task_store,
             )
+            todos = TodoConsole(memory.storage, manager, session) if proactive_todos else None
             schedules = create_schedules(manager, session, memory_model)
             if schedules is not None:
                 resources.callback(schedules.close)
@@ -488,6 +491,7 @@ async def converse(
                         on_focus_changed=partial(update_terminal_focus, progress, manager) if progress is not None else None,
                         json_output=json_output,
                         schedules=schedules,
+                        **({"todos": todos} if todos is not None else {}),
                     )
 
             if channel is None:
@@ -555,6 +559,7 @@ def main() -> None:
     parser.add_argument("--max-concurrent-tasks", type=int, default=DEFAULT_MAX_CONCURRENT_TASKS,
                         help=messages.TASK_CONCURRENCY_HELP.format(count=DEFAULT_MAX_CONCURRENT_TASKS))
     parser.add_argument("--match-workflows", action="store_true", help=messages.WORKFLOW_MATCH_HELP)
+    parser.add_argument("--proactive-todos", action="store_true", help=messages.TODO_FLAG_HELP)
     parser.add_argument("--no-glow", action="store_true", help=messages.CLI_NO_GLOW_HELP)
     args = parser.parse_args()
     if args.max_concurrent_tasks < 1:
@@ -563,6 +568,8 @@ def main() -> None:
         parser.error(messages.CLI_INVALID_OBSERVE_PORT)
     if args.wechat_login and (args.wechat or args.cli or args.json or args.observe is not None):
         parser.error(messages.CLI_INVALID_LOGIN_FLAGS)
+    if args.proactive_todos and (args.wechat_login or (args.wechat and not args.cli)):
+        parser.error(messages.TODO_CLI_ONLY)
     if args.wechat and args.json:
         parser.error(messages.CLI_INVALID_JSON_CHANNEL)
     try:
@@ -574,6 +581,8 @@ def main() -> None:
             options["cli"] = True
         if args.match_workflows:
             options["match_workflows"] = True
+        if args.proactive_todos:
+            options["proactive_todos"] = True
         if args.no_glow:
             options["use_glow"] = False
         if args.max_concurrent_tasks != DEFAULT_MAX_CONCURRENT_TASKS:

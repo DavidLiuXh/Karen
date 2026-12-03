@@ -155,6 +155,8 @@ uv run --env-file .env karen --observe
 
 定时规则会跨重启保存，但**仅在 Karen 运行期间触发**，错过的周期不会补跑。
 
+通过 `uv run --env-file .env karen --proactive-todos` 启动后，Karen 会从新的终端对话中发现明确承诺。每天当地时间 09:00 后展示最多五条建议，当日 09:00 后首次启动时也会检查。用 `/todo` 查看待办，`/todo accept ID` 提交任务，`/todo done ID` 标记完成，或用 `/todo dismiss ID` 停止提醒。
+
 可[单独配置 OAuth](docs/GMAIL.md) 启用 Gmail 只读访问；持续新邮件监测尚未实现。
 
 ## 看见执行过程

@@ -149,6 +149,20 @@ class Storage:
                 CREATE INDEX IF NOT EXISTS events_time ON events(occurred);
                 CREATE INDEX IF NOT EXISTS events_task ON events(request_id, sequence);
                 CREATE INDEX IF NOT EXISTS events_conversation ON events(conversation_id, sequence);
+                CREATE TABLE IF NOT EXISTS todo_evidence(
+                    id TEXT PRIMARY KEY, event_id TEXT NOT NULL, offset INTEGER NOT NULL,
+                    quote TEXT NOT NULL, occurred REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS todos(
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, due TEXT, created REAL NOT NULL,
+                    original TEXT NOT NULL REFERENCES todo_evidence(id),
+                    current TEXT NOT NULL REFERENCES todo_evidence(id),
+                    state TEXT NOT NULL DEFAULT 'open', task_id TEXT
+                );
+                CREATE TABLE IF NOT EXISTS todo_closed_reminders(request_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS todo_daily(
+                    id INTEGER PRIMARY KEY CHECK(id=1), day TEXT NOT NULL, checked REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS files(
                     relative_file TEXT PRIMARY KEY, watermark INTEGER NOT NULL
                 );
@@ -548,7 +562,10 @@ class Storage:
                 for layer in ("m1", "m2")
             }
 
-    def commit_memories(self, event_id: str, changed: list[StoredMemory], expected_revision: int):
+    def commit_memories(
+        self, event_id: str, changed: list[StoredMemory], expected_revision: int, *, todo_event=None,
+        todo_changes=(),
+    ):
         with self.connection() as conn:
             current = conn.execute("SELECT value FROM meta WHERE key='revision'").fetchone()[0]
             if current != expected_revision:
@@ -578,6 +595,10 @@ class Storage:
                     "INSERT INTO memory_fts VALUES(?,?,?)",
                     (memory.memory_id, memory.layer, " ".join(terms(memory.text))),
                 )
+            if todo_changes:
+                from .todos import TodoStore
+
+                TodoStore.apply(conn, todo_event, todo_changes, now)
             if changed:
                 conn.execute("UPDATE meta SET value=? WHERE key='revision'", (revision,))
             conn.execute(

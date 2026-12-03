@@ -328,3 +328,25 @@ QUERY_RECALL_NEEDED_DESCRIPTION = (
 QUERY_RECALL_REASON_DESCRIPTION = "一句话说明召回要补充哪方面信息，或为什么当前输入及当前任务上下文已经足够。"
 
 HISTORY_SELECTION_REPAIR = "上次历史选择包含候选表之外的事件 ID。请重新核对原始输入，只从 allowed_event_ids 对应的 history_candidates 选择；无法确认时返回 ambiguous/unavailable。重新返回完整 Ranking，不延续任何无效选择。"
+
+EXTRACT_TODOS = """
+When a new event has payload.proactive_todo_capture=true, also extract its todo changes.
+Use only that user's own explicit pending commitments, deadlines and follow-ups. General wishes,
+requests for the assistant to act now, hypothetical scenarios, suggestions, past actions without
+an existing open todo, and quoted or pasted third-party statements are not commitments.
+Each change needs a unique exact quote from that event's payload.content, containing the commitment
+or the change and its identifying words. Use a separate nonoverlapping quote per distinct action.
+Use action add and a short action title in the user's language for new commitments.
+For done, cancel or reschedule, copy the full existing title from open_todo_titles or from a
+clearly identified earlier commitment in this extraction batch. Omit updates unless exactly one
+item is identified by the user's words. Omit adds that merely restate an existing commitment.
+For add/reschedule, resolve dates using todo_local_dates[event_id] as the local calendar date.
+That date already accounts for timezone. Ignore the date portion of occurred_at for relative dates.
+For example, if the local date is 2026-03-04, “明天” is 2026-03-05 and “后天” is 2026-03-06.
+Return due in YYYY-MM-DD and due_phrase as the exact date wording copied from the change's quote.
+For example, for “明天提交报表”, due_phrase is “明天”. If the date is absent, conditional on an
+unknown date, or ambiguous, return null for both. Never invent a date or date wording.
+In ordinary summaries for these events, keep the user's relative wording without adding a
+converted calendar date. The absolute date belongs in the structured todo change.
+For every other event omit todos.
+"""

@@ -118,6 +118,7 @@ class Extractor:
         async with asyncio.timeout(request.timeout_seconds):
             for attempt in range(2):
                 payload = None
+                repair_instruction = REPAIR
                 try:
                     await self.background_ready()
                     response = await self.model.generate(
@@ -175,6 +176,8 @@ class Extractor:
                         raise
                     # validate callbacks emit contract codes, never provider exception text.
                     feedback = getattr(error, "feedback", {"code": str(error)})
+                    if role == "memory_verify":
+                        repair_instruction += prompt_text.VERIFICATION_EVIDENCE_REPAIR
                     if attempt:
                         raise ModelCallError("MODEL_RESPONSE_INVALID",
                             "Memory evidence repair exhausted", details={"validation": feedback},
@@ -201,7 +204,7 @@ class Extractor:
                 )
                 request = replace(
                     request,
-                    task_instruction=instruction + REPAIR,
+                    task_instruction=instruction + repair_instruction,
                     input_data={
                         **repair_inputs,
                         "previous_response": payload,

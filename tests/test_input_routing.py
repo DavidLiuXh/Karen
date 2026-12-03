@@ -83,6 +83,10 @@ async def test_direct_memory_reply_is_reviewed_against_original_evidence(
     assert result.goal is None and result.questions == () and session.messages == ()
     review = model.requests[-2]
     assert review.role == "intent_response_review"
+    assert "独立复核模块" in review.system_instruction
+    assert "自然、具体的短句" not in review.system_instruction
+    assert "按 request_id、发生时间和 source.sequence" in review.system_instruction
+    assert (review.system_instruction + review.task_instruction).count("对清单每个 evidence_id") == 1
     assert review.input_data["original_input"]["memory"] == memory
     assert review.input_data["draft"]["decision"]["answer"] == draft["decision"]["answer"]
     revision = model.requests[-1]

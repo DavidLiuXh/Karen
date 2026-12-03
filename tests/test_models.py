@@ -275,7 +275,8 @@ async def test_execution_output_limits_follow_selected_provider_models(monkeypat
     )
 
 
-async def test_planner_view_preserves_execution_evidence_and_original_goal():
+@pytest.mark.parametrize("followup", [False, True])
+async def test_planner_view_preserves_execution_evidence_and_original_goal(followup):
     from dynamic_graph import FakeModelClient, ModelResponse
 
     from karen.model.models import KarenPlannerModel
@@ -291,9 +292,15 @@ async def test_planner_view_preserves_execution_evidence_and_original_goal():
     goal = {"inputs": {"date": "2026-11-11"}, "context": original_context}
     backend = FakeModelClient([ModelResponse({})])
     planner = KarenPlannerModel(backend)
+    allowed = [{"name": "deepseek.fetch", "kind": "tool", "timeout_hint": None, "read_only": True}]
+    if followup:
+        allowed.extend(
+            {"name": name, "kind": "tool", "read_only": True}
+            for name in ("deepseek.search_followup", "deepseek.fetch_search_results")
+        )
     request = ModelRequest("planner", "system", "task", {"goal": goal, "repair": {},
         "examples": [{"case_name": "example", "capability_keys": [], "response": {"outcome": "blocked"}}],
-        "allowed_capabilities": [{"name": "demo", "timeout_hint": None, "read_only": False}],
+        "allowed_capabilities": allowed,
         "current_time_utc": "2026-11-11T00:00:00Z",
     }, {})
     await planner.generate(request)
@@ -309,7 +316,10 @@ async def test_planner_view_preserves_execution_evidence_and_original_goal():
     }
     assert sent["goal"]["inputs"] == goal["inputs"] and sent["repair"] == {}
     assert sent["examples"] == [{"response": {"outcome": "blocked"}}]
-    assert sent["allowed_capabilities"] == [{"name": "demo", "read_only": False}]
+    assert sent["allowed_capabilities"] == [
+        {key: value for key, value in capability.items() if value is not None} for capability in allowed
+    ]
+    assert ("Only for in-depth research" in backend.requests[0].system_instruction) is followup
     assert request.input_data["goal"]["context"] == original_context
     assert original_context["conversation"][0]["content"] == "2026-11-11"
 

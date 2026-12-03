@@ -21,6 +21,7 @@ from .prompts import (
     LOCAL_EDIT_PLANNING,
     PLANNER_BINDING_REPAIR,
     PLANNER_RESPONSE_WITHOUT_RECALL,
+    RESEARCH_FOLLOWUP_PLANNING,
     WEB_TOOL_SELECTION,
 )
 
@@ -184,9 +185,16 @@ class KarenPlannerModel:
             **{key: value for key, value in data.items() if key in stable},
             **{key: value for key, value in data.items() if key not in stable},
         }
+        catalog = data.get("allowed_capabilities")
+        tools = {entry.get("name") for entry in catalog or () if entry.get("kind") == "tool"}
+        followup = (
+            RESEARCH_FOLLOWUP_PLANNING
+            if catalog is None or {"deepseek.search_followup", "deepseek.fetch_search_results"} <= tools
+            else ""
+        )
         backend_request = replace(
             request,
-            system_instruction=(request.system_instruction + self.web_tool_selection + FINAL_DELIVERY_PLANNING
+            system_instruction=(request.system_instruction + self.web_tool_selection + followup + FINAL_DELIVERY_PLANNING
                                 + LOCAL_EDIT_PLANNING),
             input_data=ordered_data,
         )

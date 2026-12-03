@@ -649,13 +649,18 @@ class Retriever:
             "source_count": len(inputs["sources"]), "input_bytes": len(encode(inputs).encode()),
         })
         allowed_event_ids = {item["event_id"] for item in inputs["history_candidates"]}
+        rank_instruction = RERANK + (
+            prompt_text.RERANK_NO_HISTORY
+            if analysis.dialogue_dependency in {"none", "current_task"} and not allowed_event_ids
+            else prompt_text.RERANK_HISTORY
+        )
         try:
             if len(encode(inputs).encode()) > input_budget:
                 raise ValueError("RERANK_INPUT_TOO_LARGE")
             rank_state = {**state, "deadline": min(
                 state["deadline"], time.monotonic() + RERANK_TIMEOUT_SECONDS + 1.5,
             )}
-            ranking = await self.call(rank_state, "memory_rerank", RERANK, inputs, Ranking)
+            ranking = await self.call(rank_state, "memory_rerank", rank_instruction, inputs, Ranking)
             if not set(ranking.selected_event_ids) <= allowed_event_ids:
                 self.service.observer.emit("memory.rerank.selection_repair", data={
                     "invalid_event_count": len(set(ranking.selected_event_ids) - allowed_event_ids),
@@ -663,7 +668,7 @@ class Retriever:
                 # Source-table IDs are evidence locators, not additional choices.
                 # Ask for a bounded correction; never silently accept unseen IDs.
                 ranking = await self.call(
-                    rank_state, "memory_rerank", RERANK + "\n" + prompt_text.HISTORY_SELECTION_REPAIR,
+                    rank_state, "memory_rerank", rank_instruction + prompt_text.HISTORY_SELECTION_REPAIR,
                     inputs, Ranking,
                 )
             if sorted(r.memory_id for r in ranking.ranking) != sorted(primary):

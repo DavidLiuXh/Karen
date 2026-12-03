@@ -20,19 +20,6 @@ interests, or a market reaction alone does not establish who drove a decision. F
 source text before synthesis. When URLs are discovered at runtime, bind the
 whole results array to deepseek.fetch_search_results if authorized. Avoid
 indexing a result that may be absent. For known URLs use a single-page reader.
-For in-depth research with material gaps that may only become clear after
-reading the first sources, plan one optional follow-up when deepseek.search_followup
-is authorized and compatible with the requested search provider. Have a model assess the initial
-source evidence against the requested deliverables. It should emit a required string
-query (maxLength 128), empty if the evidence is sufficient. If an expected
-primary record could settle a material decision date or rationale and only
-secondary accounts were obtained, treat that as a gap. Keep decision,
-announcement and effective dates distinct in the evidence. Use a targeted query
-for the most consequential missing fact or conflict. Bind that query to
-deepseek.search_followup and bind its entire results array to
-deepseek.fetch_search_results. Give synthesis the first-pass evidence and the
-follow-up pages; require it to explain any material unresolved gap. Skip this
-sequence for straightforward lookups.
 Treat summaries as leads. Preserve relevant leads, supporting passages and
 attribution through extraction. Prefer dated event-specific sources over
 general profiles when resolving conflicting claims. If a page cannot be read,
@@ -48,6 +35,29 @@ Prefer primary documents or official filing repositories. Verify that each
 source supports the requested facts and report material gaps.
 These text tools cannot read PDFs. An older filing cannot substitute for a
 requested reporting period.
+"""
+
+RESEARCH_FOLLOWUP_PLANNING = """
+Only for in-depth research when the requested provider permits it, plan one optional follow-up
+for material gaps in first-pass evidence. A worker assesses coverage against the deliverable and
+returns a required string query (maxLength 128), empty when coverage suffices. An available primary
+record that could resolve an important decision date or rationale is a gap when only secondary
+evidence exists. Keep decision, announcement and effective dates distinct. Bind the targeted query
+to deepseek.search_followup, pass its whole results array to deepseek.fetch_search_results, and give
+synthesis both passes and any unresolved evidence gaps.
+Each existing evidence-extraction worker emits separate coverage and full evidence in the same call. An empty follow-up query skips the network call.
+Use a plain string schema for coverage and give the worker a target of about 512
+characters in its instruction. Keep the output, state and receiving input schemas for
+coverage free of maxLength: source URLs and material caveats can make a useful note longer.
+Tie coverage to the requested questions: record key findings with source URLs,
+material conflicts, and missing or weak support. Omit background and duplicated evidence.
+If a branch has no usable evidence, say what could not be established. Map coverage and
+full evidence to separately addressable state fields. Bind only the coverage fields and
+the relevant goal constraints to the follow-up decision. Do not bind raw search or page
+results or full extracted evidence to that decision. Bind the full source-backed evidence
+and any follow-up evidence to final synthesis, retaining quotations, citations and caveats.
+Coverage notes are for the follow-up decision; the full evidence carries the same facts and
+limitations to synthesis without repeating those notes.
 """
 
 FINAL_DELIVERY_PLANNING = """
@@ -85,22 +95,4 @@ PLANNER_BINDING_REPAIR = """
 目标与已注册能力契约，返回该节点完整的 input_bindings，包括未受影响的绑定。
 只返回包含 input_bindings 的对象。程序会保留图的其他部分并校验完整图。
 只引用已有且保证可用的输入和状态字段。
-"""
-
-
-WEB_TOOL_SELECTION += """
-
-When using the authorized deepseek.search_followup for optional research, have each
-existing evidence-extraction worker emit a separate coverage field alongside its full
-evidence in the same call. The decision must allow an empty query when evidence suffices.
-Bind it to deepseek.search_followup, whose empty-query behavior skips the network call.
-Use a string with maxLength 768 for coverage. Tie coverage to the requested questions:
-record key findings with source URLs, material conflicts, and missing or weak support.
-If a branch has no usable evidence, say what could not be established. Map coverage and
-full evidence to separately addressable state fields. Bind only the coverage fields and
-the relevant goal constraints to the follow-up decision. Do not bind raw search or page
-results or full extracted evidence to that decision. Bind the full source-backed evidence
-and any follow-up evidence to final synthesis, retaining quotations, citations and caveats.
-Coverage notes are for the follow-up decision; the full evidence carries the same facts and
-limitations to synthesis without repeating those notes.
 """

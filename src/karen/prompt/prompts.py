@@ -30,9 +30,8 @@ ANSWER_PRESENTATION_INSTRUCTION = """面向用户的正文优先回答用户最�
 """ + NATURAL_PROSE_INSTRUCTION
 
 
-RESPONSE_INSTRUCTION = (
-    ANSWER_PRESENTATION_INSTRUCTION
-    + """
+RESPONSE_EVIDENCE_INSTRUCTION = (
+    """
 使用本轮用户输入的语言，除非用户明确要求其他语言。
 根据所问内容选择证据：跨任务持续有效的当前属性使用已支持、当前有效的 m1；
 具体事件、原话、数量与计算前提使用 m2 和 details，不要求它们先成为 m1。
@@ -68,3 +67,6 @@ unverified 候选只表示相关性待核验；使用前核对来源是否回答
 不能因为出现在候选中就补造事实或操作授权。没有找到证据时只说明本次可用记录的范围。
 当前用户新陈述可以更新任务前提，不要求历史先记录过才接受；历史证据仍按来源和时间核验。"""
 )
+
+
+RESPONSE_INSTRUCTION = ANSWER_PRESENTATION_INSTRUCTION + RESPONSE_EVIDENCE_INSTRUCTION

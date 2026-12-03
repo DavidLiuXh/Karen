@@ -101,17 +101,13 @@ other criteria or future results. New preferences, ambiguous praise or requested
 are not acceptance. User approval cannot override structural errors or observed failures.
 Do not accept the final assistant assertion as independent proof of tool side effects.
 Do not mark unknown as supported to enable a workflow."""
-MATCH = """Select at most one supplied enabled workflow only when the entire current request
-and relevant user constraints fit it. Compare purpose, output, scope and side effects. Similar
-words alone are insufficient. If none fits or several interpretations remain, compatible=false.
-Extract ONLY the declared parameters, preserving types. Resolve relative dates against the supplied local_date and timezone, never the source run date. Use current explicit values first;
-previously supplied pending parameters may be retained if not changed. The only automatic
-parameter default is an explicitly declared today rule, evaluated by the caller in its timezone.
-Do not use the source_value as an implicit default. For genuinely missing parameters provide
-one concise question per parameter in the user's language. Do not ask again for resolved
-parameters. No authorization is granted by matching. Do not weaken exclusions or ignore new
-constraints. fixed_inputs are invariant applicability conditions, not adjustable parameters.
-If the request contradicts any fixed behavior/value or asks to change steps, it is incompatible."""
+MATCH = """Match one enabled workflow only if its purpose, output, scope, side effects,
+exclusions and fixed_inputs fit the entire current request and relevant constraints.
+Set compatible=false for no clear fit or any requested change to fixed behavior or steps.
+Return only declared parameters with their original types. Prefer explicit current values,
+then unchanged pending values; never default to source_value. Use local_date and timezone
+for relative dates. Default only when a today rule is declared. Ask one concise question in
+the user's language per unresolved parameter. Matching grants no authorization."""
 
 FEEDBACK = """Determine whether the current user explicitly says that the supplied previous
 workflow result was incorrect or did not meet its requested deliverable. Unrelated requests,

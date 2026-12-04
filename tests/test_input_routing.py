@@ -32,6 +32,38 @@ def routing(handling="assess", *, types=None, relation="new"):
     }
 
 
+async def test_pure_reminder_keeps_raw_history_without_extracting_memory(tmp_path):
+    from types import SimpleNamespace
+
+    from dynamic_graph import FakeModelClient as RawModel
+
+    model = MemoryModel()
+    memory = ContextMemory(root_dir=tmp_path / "memory", model=model, embeddings=LocalEmbeddings())
+    await memory.start()
+    reminder = {**routing(), "schedule_reminder": True}
+    agent = Karen(
+        intent=IntentRecognizer(RawModel([reminder])),
+        engine=SimpleNamespace(list_capabilities=list), memory=memory,
+    )
+
+    async def schedule(_text, _received_at, *, request_id):
+        assert request_id
+        return "提醒已保存"
+
+    agent.schedule_reminder = schedule
+    text = "今天下午提醒我喝水。"
+    try:
+        turn = await agent.advance(IntentSession(), text, allow_reminder=True, capture_todo=True)
+        assert turn.response == "提醒已保存"
+        agent.record_response(turn.session, turn.response, trace_id=turn.trace_id)
+        await memory.flush()
+        row, = memory.storage.event_rows(request_id=turn.session.request_id)
+        assert memory.storage.load_event(row["event_id"]).payload["content"] == text
+        assert model.requests == []
+    finally:
+        await memory.close()
+
+
 def focused(assessment):
     return {key: assessment[key] for key in ("references", "requirement_conflicts", "reason")
             if key in assessment}

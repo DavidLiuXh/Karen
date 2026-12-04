@@ -1155,15 +1155,17 @@ class IntentRecognizer:
         def apply_coverage(verdict):
             if not verdict.accepted:
                 return None
-            if isinstance(draft.decision, Ready):
-                goal = draft.decision.goal.model_copy(update={
-                    "evidence_coverage": verdict.evidence_coverage,
-                })
-                accepted = draft.model_copy(update={
-                    "decision": draft.decision.model_copy(update={"goal": goal}),
-                })
-            else:
-                accepted = draft.model_copy(update={"evidence_coverage": verdict.evidence_coverage})
+            accepted = draft
+            if verdict.evidence_coverage:
+                if isinstance(draft.decision, Ready):
+                    goal = draft.decision.goal.model_copy(update={
+                        "evidence_coverage": verdict.evidence_coverage,
+                    })
+                    accepted = draft.model_copy(update={
+                        "decision": draft.decision.model_copy(update={"goal": goal}),
+                    })
+                else:
+                    accepted = draft.model_copy(update={"evidence_coverage": verdict.evidence_coverage})
             self._check_evidence_coverage(inputs, accepted)
             return accepted
 

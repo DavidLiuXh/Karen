@@ -55,6 +55,8 @@ class MeteredModel:
             return response
         except Exception as error:
             call["error_code"] = getattr(error, "code", type(error).__name__)
+            if isinstance(error, ModelCallError):
+                call["usage"] = error.usage
             raise
         finally:
             call["seconds"] = round(time.monotonic() - started, 3)
@@ -364,6 +366,7 @@ async def evaluate_case(
         result["stage_metrics"] = stage_metrics(case, result)
         result["seconds"] = round(time.monotonic() - started, 3)
         result["model_calls"] = meter.calls
+        result["token_usage_by_role"] = summarize_token_usage(meter.calls)
         (directory / "result.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2) + "\n"
         )
@@ -383,6 +386,30 @@ def summarize(results):
         }
         for key, counts in groups.items()
     }
+
+
+def summarize_token_usage(calls):
+    totals = {}
+    for call in calls:
+        role = call["role"]
+        group = totals.setdefault(role, {
+            "calls": 0,
+            "failures": 0,
+            "input_tokens": {"known_total": 0, "unknown_calls": 0},
+            "input_cache_hit_tokens": {"known_total": 0, "unknown_calls": 0},
+            "input_cache_miss_tokens": {"known_total": 0, "unknown_calls": 0},
+            "output_tokens": {"known_total": 0, "unknown_calls": 0},
+        })
+        group["calls"] += 1
+        group["failures"] += "error_code" in call
+        usage = call.get("usage") or {}
+        for key in ("input_tokens", "input_cache_hit_tokens", "input_cache_miss_tokens", "output_tokens"):
+            value = usage.get(key)
+            if type(value) is int and value >= 0:
+                group[key]["known_total"] += value
+            else:
+                group[key]["unknown_calls"] += 1
+    return totals
 
 
 def revision(path):
@@ -456,6 +483,8 @@ async def run(manifest_path, output, *, split="all", suites=(), case_ids=(), con
             (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
     await asyncio.gather(*(evaluate(case) for case in cases))
+    token_usage = summarize_token_usage(call for row in results for call in row.get("model_calls", ()))
+    (output / "token_usage.json").write_text(json.dumps(token_usage, indent=2) + "\n")
     metadata_path = output / "run.json"
     metadata = json.loads(metadata_path.read_text())
     changed = {}

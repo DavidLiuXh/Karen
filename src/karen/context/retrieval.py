@@ -613,7 +613,11 @@ class Retriever:
     async def rank(self, state):
         primary, analysis = state["primary"], state["analysis"]
         degraded = list(state["degraded"])
-        if not primary and not analysis.uses_external_history:
+        if not primary and (not analysis.uses_external_history or not state["anchors"]):
+            if analysis.dialogue_dependency == "needed":
+                return {"ranking": Ranking(
+                    ranking=[], history_status="unavailable", history_reason=messages.HISTORY_LINK_UNVERIFIED,
+                )}
             return {"ranking": Ranking(ranking=[])}
         records = {mid for bundle in state["bundles"].values() for mid in bundle}
         anchors = [

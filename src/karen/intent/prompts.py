@@ -340,13 +340,13 @@ EVIDENCE_COVERAGE_INSTRUCTION = """
 evidence_to_consider 是程序从已召回证据形成的检查清单，证据原文及时间/状态仍以 memory 为准。
 m1/m2 的 evidence_id 对应 memory_id；m3 的 ID 由 source.event_id、冒号和 source.pointer 组成。
 检查清单不是新要求，不授权继承旧任务，也不能把未实践的探索写成实践。
-对清单每个 evidence_id 恰好返回一个 evidence_coverage 条目，不得编造 ID。
+核对清单中的全部证据。生成 evidence_coverage 时，对清单每个 evidence_id 恰好返回一个条目，不得编造 ID。
 covered 表示回答/目标实际考虑了该事实或用途，output_quote 引用 answer 或目标的
 objective/success_criteria/constraints 中能体现它的连续文字，不能引用 supporting_facts。
 context_only 仅用于无需在交付物逐条复述的辅助背景，reason 说明它如何影响本次回答；
 直接相关的实践、明确探索用途、解释变化所需事实不能仅当成辅助背景而被泛化内容替代。
 not_applicable 必须说明本轮范围、当前要求、时间或证据限制为何排除它；不能以排序靠后排除。
-直接回应时 evidence_coverage 在根对象，目标评估时在 decision.goal 内。澄清无需覆盖报告。
+回应和目标草稿及修订须提交完整覆盖。直接回应时 evidence_coverage 在根对象，目标评估时在 decision.goal 内。澄清无需覆盖报告。
 """
 
 DIRECT_RESPONSE_INSTRUCTION += EVIDENCE_COVERAGE_INSTRUCTION
@@ -371,7 +371,8 @@ DIRECT_RESPONSE_REVIEW_SYSTEM_INSTRUCTION = (
 )
 
 COMPACT_REVIEW_INSTRUCTION = """
-草稿准确完整时返回 accepted=true 和草稿的 evidence_coverage，issues 留空。
+草稿准确完整时返回 accepted=true，issues 留空。若草稿的覆盖清单也完整准确，省略 evidence_coverage 以直接沿用；
+覆盖清单缺失或需更正时，返回完整的 evidence_coverage。不得因省略覆盖清单而跳过对原始证据的核对。
 草稿需要修改时返回 accepted=false 和简短、可执行的 issues，evidence_coverage 留空。
 本轮只给出复核结论，不重写草稿。覆盖引文必须取自草稿的实际交付文字。
 """

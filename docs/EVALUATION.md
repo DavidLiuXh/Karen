@@ -40,6 +40,8 @@ uv run --env-file .env python -m karen.evaluation run \
 
 run 支持 --suite、--case 精确选择，--split heldout 验收留出集。每例 result.json 和汇总 results.jsonl/summary.json 包含首次结果、失败阶段、判定、模型调用/耗时、实际使用量；observability 下保存因果追踪。诊断时优先定位路由、澄清、提取、召回、评分、规划、执行哪一步失败，不直接修改最终答案。
 
+`token_usage.json` 按模型角色汇总调用、失败和已知 token 用量，单例 `result.json` 也保留同口径统计。失败响应携带的用量计入总量，每项指标另列供应商未提供该值的调用数。
+
 建议串行运行真实模型评测（`--concurrency 1`），减少服务并发与本地资源竞争的干扰。运行开始和结束分别校验两个项目 src 下的 Python、提示词文本和 JSON 资源哈希。`run.json` 的 `source_integrity=stable` 才能用于同版本比较；源码变化时保留所有结果并以 `SOURCE_CHANGED_DURING_EVALUATION` 报错，不能把该轮当作冻结版本验收。旧轮次没有结束校验，需在报告中明确其验证范围。
 
 产品当前使用 DeepSeek Flash 的 JSON object 输出。意图理解、直接回答与执行启用低强度思考；记忆提取、核验、查询和精排保持非思考，遵守已有召回截止时间。各客户端设置和实际调用用量单独记录。评分器仍使用协议 1 原来的 DeepSeek Chat / function calling 请求，与产品工厂隔离，不随产品思考设置改变。严格 JSON/schema 校验、有界重试和原截止时间保持；思考模式不会自动提高评分或证明业务正确。

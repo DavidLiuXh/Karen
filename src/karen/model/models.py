@@ -20,6 +20,7 @@ from .prompts import (
     FINAL_DELIVERY_PLANNING,
     LOCAL_EDIT_PLANNING,
     PLANNER_BINDING_REPAIR,
+    PLANNER_BINDING_REPAIR_SYSTEM,
     PLANNER_RESPONSE_WITHOUT_RECALL,
     RESEARCH_FOLLOWUP_PLANNING,
     WEB_TOOL_SELECTION,
@@ -203,12 +204,31 @@ class KarenPlannerModel:
             response = await self.model.generate(backend_request)
         else:
             previous, index = scope
+            graph = previous["graph"]
             bindings_schema = TypeAdapter(dict[str, Binding]).json_schema()
             definitions = bindings_schema.pop("$defs", {})
+            # The repair can only change one binding map. Other nodes contribute
+            # source contracts and topology, not their full worker prompts.
+            source_fields = {"id", "kind", "depends_on", "writes", "output_schema", "capability"}
+            repair_graph = {**graph, "nodes": [
+                node if position == index or not isinstance(node, dict)
+                else {key: value for key, value in node.items() if key in source_fields}
+                for position, node in enumerate(graph["nodes"])
+            ]}
+            repair_data = {
+                key: value for key, value in data.items()
+                if key not in {"examples", "allowed_capabilities", "repair"}
+            }
             response = await self.model.generate(replace(
                 backend_request,
+                system_instruction=PLANNER_BINDING_REPAIR_SYSTEM,
                 task_instruction=PLANNER_BINDING_REPAIR,
-                input_data={**data, "repair_node_index": index},
+                input_data={
+                    **repair_data, "repair_node_index": index,
+                    "repair": {
+                        **data["repair"], "previous_response": {**previous, "graph": repair_graph},
+                    },
+                },
                 output_schema={
                     "type": "object",
                     "properties": {"input_bindings": bindings_schema},
@@ -224,7 +244,6 @@ class KarenPlannerModel:
                     "MODEL_RESPONSE_INVALID", "Planner returned an invalid binding repair",
                     retryable=True, usage=response.usage, provider_request_id=response.provider_request_id,
                 )
-            graph = previous["graph"]
             nodes = list(graph["nodes"])
             nodes[index] = {**nodes[index], "input_bindings": patch["input_bindings"]}
             response = replace(

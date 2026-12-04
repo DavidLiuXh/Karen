@@ -260,8 +260,10 @@ class Karen:
                                 self.finish_memory_request(session)
                                 session = session.model_copy(update={"request_id": uuid4().hex})
                             warnings = []
-                            self._capture(session, "user_message", input_payload, warnings,
-                                          occurred_at=received_at)
+                            self._capture(
+                                session, "user_message", {"content": user_input}, warnings,
+                                occurred_at=received_at, raw_only=True,
+                            )
                             reply = await self.schedule_reminder(
                                 user_input, received_at, request_id=session.request_id,
                             )

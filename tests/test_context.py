@@ -2705,7 +2705,7 @@ async def test_ranking_projection_preserves_source_roles_and_truncation(memory):
         "user": original.model_copy(update={"memory_id": "user", "sources": [user]}),
         "assistant": original.model_copy(update={"memory_id": "assistant", "sources": [assistant]}),
         "long": original.model_copy(update={"memory_id": "long", "sources": [long_source]}),
-        "empty_value": original.model_copy(update={"memory_id": "empty_value", "value": []}),
+        "empty_value": original.model_copy(update={"memory_id": "empty_value", "value": [], "sources": [user]}),
     }
     compact, sources = ranking_records(records, records)
     by_id = {r["memory_id"]: r for r in compact}

@@ -8,6 +8,35 @@ from karen.evaluation.datasets import clamber, longmemeval, parse_date, prepare_
 from karen.evaluation.runner import check_step, summarize
 
 
+async def test_token_report_includes_metered_failures_and_marks_unknown_usage():
+    from dynamic_graph import FakeModelClient, ModelCallError, ModelRequest, ModelResponse
+
+    from karen.evaluation.runner import MeteredModel, summarize_token_usage
+
+    meter = MeteredModel(FakeModelClient([
+        ModelCallError("MODEL_RESPONSE_TRUNCATED", "truncated", usage={
+            "input_tokens": 120, "output_tokens": 11,
+            "input_cache_hit_tokens": 20, "input_cache_miss_tokens": 100,
+        }),
+        ModelResponse({}, {"input_tokens": 150, "output_tokens": 25, "input_cache_hit_tokens": 0}),
+        ModelCallError("MODEL_TIMEOUT", "timeout"),
+    ]))
+    request = ModelRequest("intent", "", "", {}, {})
+    with pytest.raises(ModelCallError, match="truncated"):
+        await meter.generate(request)
+    await meter.generate(request)
+    with pytest.raises(ModelCallError, match="timeout"):
+        await meter.generate(request)
+    assert summarize_token_usage(meter.calls)["intent"] == {
+        "calls": 3,
+        "failures": 2,
+        "input_tokens": {"known_total": 270, "unknown_calls": 1},
+        "output_tokens": {"known_total": 36, "unknown_calls": 1},
+        "input_cache_hit_tokens": {"known_total": 20, "unknown_calls": 1},
+        "input_cache_miss_tokens": {"known_total": 100, "unknown_calls": 2},
+    }
+
+
 def test_frozen_grader_keeps_legacy_nonthinking_request(monkeypatch):
     from karen.evaluation import runner
 

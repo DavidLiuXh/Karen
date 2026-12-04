@@ -115,6 +115,42 @@ async def test_accepted_review_preserves_draft_and_still_checks_deliverable_cove
     assert repairs[-1].input_data["validation_errors"] == [{"type": "COVERAGE_QUOTE_NOT_IN_DELIVERABLE"}]
 
 
+@pytest.mark.parametrize("kind", ["reply", "goal"])
+async def test_accepted_review_can_reuse_already_verified_draft_coverage(kind):
+    if kind == "reply":
+        draft = reply("你录制语音时可以降低环境噪声。", [use()])
+        handling = "respond"
+    else:
+        draft = {"decision": {"outcome": "ready", "goal": {
+            "objective": "改善录制语音时的设备效果", "success_criteria": ["提供具体改进方案"],
+            "evidence_coverage": [use()],
+        }}}
+        handling = "assess"
+    model = FakeModelClient([
+        {"input_types": ["question"], "handling": handling, "task_relation": "new", "reason": "已有记录"},
+        clear(), draft, {"accepted": True},
+    ])
+    result = await IntentRecognizer(model).advance(IntentSession(), "设备如何改进？", memory_context=memory())
+    if kind == "reply":
+        assert result.reply == draft["decision"]["answer"]
+    else:
+        assert result.goal.context["evidence_coverage"] == [use()]
+    assert len([r for r in model.requests if r.role.endswith("_review")]) == 1
+
+
+async def test_accepted_review_repairs_missing_draft_coverage_instead_of_reusing_it():
+    draft = reply("你录制语音时可以降低环境噪声。")
+    model = FakeModelClient([
+        {"input_types": ["question"], "handling": "respond", "task_relation": "new", "reason": "已有记录"},
+        clear(), draft, {"accepted": True}, {"accepted": True, "evidence_coverage": [use()]},
+    ])
+    result = await IntentRecognizer(model).advance(IntentSession(), "设备如何改进？", memory_context=memory())
+    assert result.reply == draft["decision"]["answer"]
+    reviews = [r for r in model.requests if r.role.endswith("_review")]
+    assert len(reviews) == 2
+    assert reviews[-1].input_data["validation_errors"] == [{"type": "INCOMPLETE_EVIDENCE_COVERAGE"}]
+
+
 @pytest.mark.parametrize("tamper", [False, True])
 async def test_schema_retry_repairs_only_invalid_fields_and_revalidates_result(tamper):
     from dynamic_graph import ModelRequest

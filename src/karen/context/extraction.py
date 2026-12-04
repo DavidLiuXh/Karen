@@ -119,6 +119,7 @@ class Extractor:
             for attempt in range(2):
                 payload = None
                 repair_instruction = REPAIR
+                truncated = False
                 try:
                     await self.background_ready()
                     response = await self.model.generate(
@@ -142,6 +143,8 @@ class Extractor:
                             usage=error.usage, provider_request_id=error.provider_request_id,
                             details=error.details) from error
                     if error.code == "MODEL_RESPONSE_TRUNCATED":
+                        truncated = True
+                        repair_instruction += prompt_text.TRUNCATION_REPAIR
                         expanded = expanded_output_budget(request.max_output_tokens, self.model)
                         if expanded <= request.max_output_tokens:
                             raise ModelCallError(
@@ -192,8 +195,10 @@ class Extractor:
                     earlier = [e for e in inputs["events"] if e["event_id"] != new_id]
                     current = [e for e in inputs["events"] if e["event_id"] == new_id]
                     repair_inputs["events"] = [*earlier[-3:], *current]
+                if truncated:
+                    repair_inputs["previous_response_truncated"] = True
                 previous = encode(payload) if isinstance(payload, (dict, list)) else payload
-                if isinstance(previous, str) and len(previous) > 4096:
+                if not truncated and isinstance(previous, str) and len(previous) > 4096:
                     payload = previous[:4096]
                     repair_inputs["previous_response_truncated"] = True
                 self.observer.emit(
@@ -207,7 +212,7 @@ class Extractor:
                     task_instruction=instruction + repair_instruction,
                     input_data={
                         **repair_inputs,
-                        "previous_response": payload,
+                        **({} if truncated else {"previous_response": payload}),
                         "validation_error": feedback,
                     },
                 )
@@ -529,7 +534,8 @@ class Extractor:
             if preference_history:
                 inputs["preference_history"] = self.extraction_inputs(preference_history.values())
             verification, name = await self.call(
-                "memory_verify", VERIFY, inputs, Verification, validate=checked_verification
+                "memory_verify", VERIFY + (prompt_text.VERIFY_INFERRED_PREFERENCE if preference_history else ""),
+                inputs, Verification, validate=checked_verification
             )
             info["verifier"] = name
         else:

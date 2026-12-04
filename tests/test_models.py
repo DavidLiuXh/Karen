@@ -476,6 +476,7 @@ async def test_planner_repairs_only_unambiguous_single_node_bindings(fallback):
     backend = FakeModelClient([{"outcome": "blocked"} if fallback else patch])
     request = ModelRequest("planner", "system", "full repair", {
         "goal": {"inputs": {"name": "示例"}},
+        "examples": [{"response": "历史示例"}],
         "repair": {"attempt": 2, "remaining_rounds": 0 if fallback == "final_round" else 1,
                    "validation_errors": errors, "previous_response": previous},
     }, {})
@@ -488,6 +489,9 @@ async def test_planner_repairs_only_unambiguous_single_node_bindings(fallback):
         sent = backend.requests[0]
         jsonschema.validate(patch, sent.output_schema)
         assert sent.input_data["repair_node_index"] == 1
+        assert "examples" not in sent.input_data
+        assert "保留原有来源" not in json.dumps(sent.input_data, ensure_ascii=False)
+        assert sent.system_instruction.startswith("你只修复既有执行图")
         assert response.payload["graph"]["nodes"] == [
             original["graph"]["nodes"][0], {"id": "target", **patch},
         ]

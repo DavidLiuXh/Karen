@@ -1413,6 +1413,7 @@ async def test_known_at_filters_future_raw_history_and_details(memory):
         assert result.history.messages == [] and result.details == []
         assert result.snapshot_revision == 0
         assert result.history.status == "unavailable"
+        assert not any(r.role == "memory_rerank" for r in model.requests)
 
 
 async def test_rerank_failure_returns_candidates_without_claiming_relevance(memory):
@@ -2355,6 +2356,8 @@ async def test_content_repair_reduces_scope_and_does_not_repeat_the_same_job(tmp
         assert len(first.input_data["events"]) == 7 and len(repaired.input_data["events"]) == 4
         assert repaired.input_data["events"][-1]["event_id"] == receipt.event_id
         assert repaired.input_data["previous_response_truncated"]
+        if code == "MODEL_RESPONSE_TRUNCATED":
+            assert "previous_response" not in repaired.input_data
         assert first.max_output_tokens == 8192
         assert repaired.max_output_tokens == (16384 if code == "MODEL_RESPONSE_TRUNCATED" else 8192)
         assert 0 < repaired.timeout_seconds <= first.timeout_seconds
@@ -2821,6 +2824,8 @@ async def test_verify_receives_only_cited_events_and_keeps_source_context(memory
     }
     assert {e["timezone"] for e in verification["events"]} == {"Asia/Shanghai"}
     assert [old["value"] for old in verification["existing"]] == ["北京"]
+    verify_request = [r for r in model.requests if r.role == "memory_verify"][-1]
+    assert "preference_history" not in verify_request.task_instruction
     _, stored, _ = service.storage.snapshot()
     active = next(m for m in stored.values() if m.layer == "m1" and m.state == "active")
     assert active.value == "上海"
@@ -2896,6 +2901,7 @@ async def test_repeated_choices_learn_a_source_backed_default(memory, monkeypatc
                     "evidence": response.payload["summaries"][0]["evidence"],
                 }]
         if request.role == "memory_verify":
+            assert "preference_history" in request.task_instruction
             history = data["preference_history"]
             assert len(history) == 1
             old = history[0]

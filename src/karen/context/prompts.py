@@ -103,10 +103,7 @@ events 只包含候选 evidence 引用的事件。按该候选的 event_id、poi
 每条 reason 用一句简短依据说明结论，不复述整个候选、既有记录或完整来源；输出严格 JSON。
 检查主体、否定、假设、引用、长期性、scope、时间和直接证据。
 不满足长期性的候选使用 uncertain/ignore；该事件的具体事实保留在 m2，不因未进 m1 而丢失。
-inferred_preference=true 须有本次选择加 preference_history 中一个独立旧任务中语义一致的选择；两项就够，不要求“以后”。
-supporting_choices 只列实际支持的历史选择，引用 /payload/content 中的短连续原文。相同任务的反复提及、
-助手默认、沉默、被任务硬性约束的做法不能计为历史支持。核对完整条件，限制为证据覆盖的同类场景。
-历史同类选择互相冲突且无法按场景区分时，用 uncertain/ignore。普通直接事实的 supporting_choices 留空。
+普通直接事实的 supporting_choices 留空。
 归纳候选不能改写显式偏好；已有同槽位显式偏好时忽略归纳候选。用户明确设定长期偏好时，
 如与既有归纳偏好互斥，直接陈述可替换归纳偏好；同值可用 reinforce 确认为显式偏好。
 先与 existing 中的事实匹配含义，不能仅因 fact_key 名字不同就认为没有旧事实。
@@ -130,7 +127,11 @@ replace 必须有真实变化依据；correct 必须有纠错依据。
 不得把助手重复提及或 GoalSpec 中的旧 memory 当新证据。"""
 
 VERIFY += FACT_SEMANTICS_INSTRUCTION + FACT_EXAMPLES
-VERIFY += """
+VERIFY_INFERRED_PREFERENCE = """
+inferred_preference=true 须有本次选择加 preference_history 中一个独立旧任务中语义一致的选择；两项就够，不要求“以后”。
+supporting_choices 只列实际支持的历史选择，引用 /payload/content 中的短连续原文。相同任务的反复提及、
+助手默认、沉默、被任务硬性约束的做法不能计为历史支持。核对完整条件，限制为证据覆盖的同类场景。
+历史同类选择互相冲突且无法按场景区分时，用 uncertain/ignore。
 few-shot：本次用户说‘这份访谈纪要按问题整理’，另一任务说‘访谈记录按每个问题分组’。
 两项都是同类场景的组织方式，由用户主动选择，表述语义一致。若无冲突且 existing 无同槽位，
 对“访谈记录默认按问题分组”用 supported/new，supporting_choices 引用另一任务里的分组原话。

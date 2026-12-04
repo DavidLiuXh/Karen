@@ -686,7 +686,19 @@ class ReusableWorkflows:
                         prompts.PROBE,
                         {
                             "request": run.text,
-                            "proposal": proposal.model_dump(mode="json", by_alias=True),
+                            "proposal": proposal.model_dump(
+                                mode="json",
+                                by_alias=True,
+                                include={
+                                    "purpose": True,
+                                    "applicability": True,
+                                    "exclusions": True,
+                                    "fixed_inputs": True,
+                                    "parameters": {
+                                        "__all__": {"name", "description", "schema_", "source_value"},
+                                    },
+                                },
+                            ),
                         },
                         ReuseProbe,
                     )

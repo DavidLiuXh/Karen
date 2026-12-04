@@ -819,6 +819,11 @@ async def test_verification_receives_the_prepared_graph_and_matching_input_schem
     model.proposal["parameters"][0]["sites"] = []
     workflows, engine, model, _, _ = await discover(tmp_path, model=model)
     try:
+        projection = next(r for r in model.requests if r.role == "workflow_probe").input_data["proposal"]
+        assert set(projection) == {"purpose", "applicability", "exclusions", "fixed_inputs", "parameters"}
+        parameter, = projection["parameters"]
+        assert set(parameter) == {"name", "description", "schema", "source_value"}
+        assert parameter["source_value"] == DAY
         verification = next(r for r in model.requests if r.role == "workflow_verify")
         prepared = verification.input_data["prepared_graph"]
         inputs = verification.input_data["prepared_goal"]["inputs"]

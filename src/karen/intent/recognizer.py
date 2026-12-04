@@ -128,10 +128,10 @@ class InputRouting(IntentContract):
         if self.capability_question and (self.handling != "respond" or self.input_types != ["question"]):
             raise ValueError("Capability questions must be direct questions")
         if self.schedule_reminder and (
-            self.input_types != ["task_request"] or self.handling != "assess"
-            or self.task_relation != "new"
+            "task_request" not in self.input_types or self.handling != "assess"
+            or set(self.input_types) - {"task_request", "task_control"}
         ):
-            raise ValueError("A reminder must be an independent task request")
+            raise ValueError("A reminder must be a reminder-only task request")
         if "task_request" in self.input_types and self.handling != "assess":
             raise ValueError("task requests must be assessed before execution")
         return self

@@ -253,9 +253,12 @@ class Karen:
                             },
                         )
                         if (
-                            allow_reminder and not continue_task and routing.schedule_reminder
+                            allow_reminder and routing.schedule_reminder
                             and self.schedule_reminder is not None
                         ):
+                            if continue_task and session.messages:
+                                self.finish_memory_request(session)
+                                session = session.model_copy(update={"request_id": uuid4().hex})
                             warnings = []
                             self._capture(session, "user_message", input_payload, warnings,
                                           occurred_at=received_at)

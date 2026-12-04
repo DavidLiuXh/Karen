@@ -77,6 +77,7 @@ class ScheduleCommand(BaseModel):
     prompt: str | None = Field(default=None, min_length=1, max_length=8000)
     rule: ScheduleRule | None = None
     question: str | None = Field(default=None, min_length=1, max_length=500)
+    notify_weixin: bool = False
 
     @model_validator(mode="after")
     def valid_action(self):
@@ -100,6 +101,7 @@ class ScheduledTask(BaseModel):
     rule: ScheduleRule
     next_run: datetime | None
     is_reminder: bool = False
+    notify_weixin: bool = False
     reminder_request_id: str | None = None
     reminder_fired: bool = False
     last_task_id: str | None = None

@@ -40,6 +40,8 @@ class ScheduledTasks:
         self._lock = None
         self.runner = None
         self.notification = None
+        self.weixin_reminder = None
+        self.weixin_ready = None
         self.close_reminder_todo = None
 
     async def start(self):
@@ -93,7 +95,7 @@ class ScheduledTasks:
     def _save(self, entry):
         # Publish in-memory changes only after durable commit in command handlers.
         excluded = {
-            field for field in ("is_reminder", "reminder_request_id", "reminder_fired")
+            field for field in ("is_reminder", "reminder_request_id", "reminder_fired", "notify_weixin")
             if not getattr(entry, field)
         }
         with self.db:
@@ -143,6 +145,16 @@ class ScheduledTasks:
                 if entry.is_reminder:
                     text = self._notify(entry)
                     self.notification(text)
+                    if entry.notify_weixin:
+                        try:
+                            if self.weixin_reminder is None:
+                                raise ValueError("SCHEDULE_WEIXIN_UNAVAILABLE")
+                            self.weixin_reminder(entry, text)
+                        except (OSError, sqlite3.Error, ValueError):
+                            self.notification(messages.SCHEDULE_WEIXIN_QUEUE_FAILED.format(
+                                schedule_id=entry.schedule_id,
+                            ))
+                            raise ValueError("SCHEDULE_WEIXIN_QUEUE_FAILED") from None
                     if entry.rule.kind == "once":
                         entry.reminder_fired = True
                         self._save(entry)
@@ -278,6 +290,8 @@ class ScheduledTasks:
             skipped=messages.SCHEDULE_SKIP_LABELS.get(entry.last_skip, "—"),
         )
 
+        if entry.notify_weixin:
+            description += "\n" + messages.SCHEDULE_WEIXIN_ROUTE
         workflow_id = self.workflow_bindings.get(entry.schedule_id)
         if workflow_id:
             description += "\n" + messages.SCHEDULE_BOUND_WORKFLOW.format(workflow_id=workflow_id)
@@ -317,6 +331,11 @@ class ScheduledTasks:
             return messages.SCHEDULE_CLARIFY.format(question=command.question)
         if command.action == "list":
             return "\n\n".join(self._describe(e) for e in self.entries.values()) or messages.SCHEDULE_EMPTY
+        if command.notify_weixin and (
+            not is_reminder or command.action != "create"
+            or self.weixin_ready is None or not self.weixin_ready()
+        ):
+            raise ValueError("SCHEDULE_WEIXIN_UNAVAILABLE")
         if command.action == "create":
             if len(self.entries) >= 100:
                 raise ValueError("SCHEDULE_LIMIT")
@@ -325,7 +344,8 @@ class ScheduledTasks:
                 raise ValueError("SCHEDULE_PAST_TIME")
             entry = ScheduledTask(schedule_id=uuid4().hex[:8], name=command.name,
                                   prompt=command.prompt, rule=command.rule, next_run=next_run,
-                                  is_reminder=is_reminder, reminder_request_id=reminder_request_id)
+                                  is_reminder=is_reminder, reminder_request_id=reminder_request_id,
+                                  notify_weixin=command.notify_weixin)
             while entry.schedule_id in self.entries:
                 entry.schedule_id = uuid4().hex[:8]
             self._save(entry)

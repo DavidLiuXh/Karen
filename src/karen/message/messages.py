@@ -237,6 +237,8 @@ SCHEDULE_INTERVAL = "每隔 {minutes:g} 分钟"
 SCHEDULE_BOUND_WORKFLOW = "绑定流程：{workflow_id}（最新启用版本）"
 SCHEDULE_ITEM = "[{schedule_id}] {name}\n规则：{timing}（{timezone}）\n下次触发：{next_time}\n最近执行：{state}；执行任务编号：{task_id}；最近跳过：{skipped}\n执行内容：{prompt}"
 SCHEDULE_DESKTOP_TITLE = "Karen 定时提醒"
+SCHEDULE_WEIXIN_ROUTE = "投递渠道：终端和已绑定的本人微信"
+SCHEDULE_WEIXIN_QUEUE_FAILED = "定时提醒 {schedule_id} 已在终端发出，微信通知未能排队。"
 SCHEDULE_REMINDER = "[定时提醒 · {name}]\n{text}"
 SCHEDULE_EVENT = "[定时任务 {schedule_id} · {name}]\n{text}"
 SCHEDULE_START_FAILED = "Karen：定时任务存储无法打开，本次未启动对话。"
@@ -246,6 +248,7 @@ SCHEDULE_STATE_LABELS = {
 }
 SCHEDULE_SKIP_LABELS = {"busy": "上一轮尚未结束", "missed": "离线期间错过，未补跑"}
 SCHEDULE_ERRORS = {
+    "SCHEDULE_WEIXIN_UNAVAILABLE": "这条提醒需要同时投递到微信。请使用 karen --cli --wechat 启动，并先从已绑定的微信私聊发一条消息，再重新设置提醒。",
     "SCHEDULE_NOT_FOUND": "未找到该定时任务。请用 /schedule list 查看编号或完整名称。",
     "SCHEDULE_TARGET_AMBIGUOUS": "存在同名定时任务，请用 /schedule list 查看后指定编号。",
     "SCHEDULE_EXPLICIT_TARGET_REQUIRED": "请在 /schedule 操作中写出完整任务名称或编号，可用 /schedule list 查看。",

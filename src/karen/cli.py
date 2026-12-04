@@ -469,6 +469,9 @@ async def converse(
             schedules = create_schedules(manager, session, memory_model)
             if schedules is not None:
                 resources.callback(schedules.close)
+                if channel is not None:
+                    schedules.weixin_ready = channel.store.has_reminder_context
+                    schedules.weixin_reminder = channel.queue_reminder
             interactive = sys.stdout.isatty()
             show_progress = (
                 interactive and sys.stdin.isatty() and not json_output

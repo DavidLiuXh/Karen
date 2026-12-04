@@ -18,6 +18,11 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer as FileObserver
+from watchdog.observers.polling import PollingObserver
 
 from ..message import messages
 from ..workflow.storage import Storage
@@ -94,61 +99,15 @@ class TraceStore:
         self._event_bytes = 0
         self._workflow_processes = set()
 
-    def version(self, *, detail=False):
-        """Fingerprint record metadata without opening, sorting or parsing the records."""
-        files = {}
-
-        def add(path, info):
-            files[os.fspath(path)] = (
-                info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
-            )
-
-        def scan(directory, matches):
-            if directory.is_symlink():
-                return
-            try:
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        if matches(entry.name):
-                            try:
-                                yield entry, entry.stat(follow_symlinks=False)
-                            except FileNotFoundError:
-                                continue
-            except FileNotFoundError:
-                return
-
-        for entry, info in scan(
-            self.root_dir / "traces", lambda name: name.endswith((".jsonl", ".health.json")),
-        ):
-            add(entry.path, info)
-        if detail:
-            for run, info in scan(self.runs_dir, IDENTIFIER.fullmatch):
-                add(run.path, info)
-                for entry, info in scan(
-                    Path(run.path),
-                    lambda name: name.endswith((".json", ".jsonl")) or name == "artifacts",
-                ):
-                    add(entry.path, info)
-                    if entry.name == "artifacts":
-                        for artifact, info in scan(Path(entry.path), lambda name: name.endswith(".json")):
-                            add(artifact.path, info)
-        else:
-            for entry, info in scan(
-                self.root_dir.parent / "workflows",
-                lambda name: name in {"index.sqlite", "index.sqlite-wal"},
-            ):
-                if entry.name == "index.sqlite" or info.st_size:
-                    add(entry.path, info)
+    def living_workflow_processes(self):
         living = []
-        if not detail:
-            for pid in self._workflow_processes:
-                try:
-                    os.kill(pid, 0)
-                except OSError:
-                    continue
-                living.append(pid)
-        # File iteration order can change independently of the records.
-        return hashlib.sha256(repr((sorted(files.items()), sorted(living))).encode()).hexdigest()
+        for pid in self._workflow_processes:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                continue
+            living.append(pid)
+        return sorted(living)
 
     def _open(self, path):
         # Only observation files and the sibling engine recording directory are readable.
@@ -664,9 +623,55 @@ class TraceStore:
         }
 
 
+class ObservationChanges(FileSystemEventHandler):
+    def __init__(self, store):
+        parent = store.root_dir.parent.resolve()
+        self.traces = parent / store.root_dir.name / "traces"
+        self.runs = parent / "runs"
+        self.workflows = parent / "workflows"
+        self.lock = threading.Lock()
+        self.list_version = self.detail_version = uuid4().hex
+
+    def invalidate(self, *, tasks, detail):
+        version = uuid4().hex
+        with self.lock:
+            if tasks:
+                self.list_version = version
+            if detail:
+                self.detail_version = version
+
+    def version(self, *, detail):
+        with self.lock:
+            return self.detail_version if detail else self.list_version
+
+    def on_any_event(self, event):
+        if event.event_type not in {"created", "deleted", "modified", "moved", "closed"}:
+            return
+        if event.is_directory and event.event_type == "modified":
+            return  # Directory writes also emit a change for the affected entry.
+        tasks_changed = detail_changed = False
+        for name in filter(None, (event.src_path, event.dest_path)):
+            path = Path(name)
+            traces = path.is_relative_to(self.traces)
+            runs = path.is_relative_to(self.runs)
+            workflows = path in {
+                self.workflows / "index.sqlite", self.workflows / "index.sqlite-wal",
+            }
+            if event.is_directory:
+                traces |= self.traces.is_relative_to(path)
+                runs |= self.runs.is_relative_to(path)
+                workflows |= self.workflows.is_relative_to(path)
+            tasks_changed |= traces or workflows
+            detail_changed |= traces or runs
+        if tasks_changed or detail_changed:
+            self.invalidate(tasks=tasks_changed, detail=detail_changed)
+
+
 def create_server(root_dir, *, port=DEFAULT_PORT):
     store = TraceStore(root_dir)
     read_lock = threading.Lock()
+    changes = ObservationChanges(store)
+    watcher = FileObserver()
     asset = Path(__file__).with_name("dashboard.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -711,6 +716,7 @@ def create_server(root_dir, *, port=DEFAULT_PORT):
             except (OSError, sqlite3.Error):
                 self.send_error(503)
                 return
+            changes.invalidate(tasks=True, detail=False)
             body = json.dumps(result).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -741,9 +747,15 @@ def create_server(root_dir, *, port=DEFAULT_PORT):
                     if limit is not None and not 1 <= limit <= 300:
                         raise ValueError("INVALID_TASK_LIMIT")
                     with read_lock:
-                        version = store.version(detail=detail)
-                        etag = '"' + hashlib.sha256((version + self.path).encode()).hexdigest() + '"'
-                        if self.headers.get("If-None-Match") == etag:
+                        # A dead or unavailable native watcher cannot validate cached data.
+                        etag = None
+                        emitters = watcher.emitters.copy()
+                        if watcher.is_alive() and emitters and all(e.is_alive() for e in emitters):
+                            version = changes.version(detail=detail)
+                            living = [] if detail else store.living_workflow_processes()
+                            key = (version, self.path, living)
+                            etag = '"' + hashlib.sha256(repr(key).encode()).hexdigest() + '"'
+                        if etag is not None and self.headers.get("If-None-Match") == etag:
                             self.send_response(304)
                             self.send_header("ETag", etag)
                             self.send_header("Cache-Control", "no-store")
@@ -763,7 +775,7 @@ def create_server(root_dir, *, port=DEFAULT_PORT):
                 return
             self.send_response(200)
             self.send_header("Content-Type", mime)
-            if url.path != "/":
+            if url.path != "/" and etag is not None:
                 self.send_header("ETag", etag)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -778,7 +790,25 @@ def create_server(root_dir, *, port=DEFAULT_PORT):
         def log_message(self, format, *args):
             pass
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class ObservationServer(ThreadingHTTPServer):
+        def server_close(self):
+            watcher.stop()
+            if watcher.ident is not None:
+                watcher.join()
+            super().server_close()
+
+    server = ObservationServer(("127.0.0.1", port), Handler)
+    if not isinstance(watcher, PollingObserver):
+        # Watch their shared parent so new directories and atomic replacements are covered.
+        watch_root = store.root_dir.parent.resolve()
+        while not watch_root.is_dir():
+            watch_root = watch_root.parent
+        try:
+            watcher.schedule(changes, str(watch_root), recursive=True)
+            watcher.start()
+        except OSError:
+            watcher.stop()
+    return server
 
 
 @contextmanager

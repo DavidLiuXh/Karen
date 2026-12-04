@@ -5,6 +5,7 @@ import json
 import socket
 import socketserver
 import threading
+import time
 import urllib.error
 import urllib.request
 from uuid import uuid4
@@ -613,8 +614,9 @@ async def test_quoted_task_history_requires_unique_executed_match(tmp_path):
 
 
 def test_observation_polling_only_parses_new_events_and_limits_first_page(tmp_path, monkeypatch):
-    traces = tmp_path / "traces"
-    traces.mkdir()
+    root = tmp_path / "observability"
+    traces = root / "traces"
+    traces.mkdir(parents=True)
     ids = [uuid4().hex for _ in range(12)]
     for index, trace_id in enumerate(ids):
         event = {
@@ -633,7 +635,7 @@ def test_observation_polling_only_parses_new_events_and_limits_first_page(tmp_pa
     monkeypatch.setattr(TraceStore, "_parse_event", staticmethod(track))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    with background_server(tmp_path, port=0) as server:
+    with background_server(root, port=0) as server:
         base = f"http://127.0.0.1:{server.server_port}"
         list_url = base + "/api/tasks?limit=10"
         detail_url = base + "/api/trace?id=" + ids[-1]
@@ -643,15 +645,32 @@ def test_observation_polling_only_parses_new_events_and_limits_first_page(tmp_pa
             with opener.open(urllib.request.Request(url, headers=headers), timeout=3) as response:
                 return json.load(response), response.headers["ETag"]
 
+        def get_updated(url, tag):
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    return get(url, tag)
+                except urllib.error.HTTPError as error:
+                    if error.code != 304 or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+
         first, list_tag = get(list_url)
         assert [task["trace_id"] for task in first["tasks"]] == ids[-1:-11:-1]
         assert first["has_more"]
         _, detail_tag = get(detail_url)
         parsed.clear()
-        for url, tag in [(list_url, list_tag), (detail_url, detail_tag)]:
-            with pytest.raises(urllib.error.HTTPError) as error:
-                get(url, tag)
-            assert error.value.code == 304
+        from karen.observability import viewer
+
+        with monkeypatch.context() as patch:
+            def unexpected_scan(*args, **kwargs):
+                pytest.fail("An unchanged observation request enumerated files")
+
+            patch.setattr(viewer.os, "scandir", unexpected_scan)
+            for url, tag in [(list_url, list_tag), (detail_url, detail_tag)]:
+                with pytest.raises(urllib.error.HTTPError) as error:
+                    get(url, tag)
+                assert error.value.code == 304
         assert parsed == []
 
         task_path = traces / f"{ids[-1]}.jsonl"
@@ -659,13 +678,23 @@ def test_observation_polling_only_parses_new_events_and_limits_first_page(tmp_pa
             handle.write(json.dumps({
                 **event, "event_type": "span.finished", "status": "ok",
             }) + "\n")
-        updated, new_tag = get(list_url, list_tag)
-        assert new_tag != list_tag
+        updated, updated_list_tag = get_updated(list_url, list_tag)
+        assert updated_list_tag != list_tag
         assert updated["tasks"][0]["status"] == "ok"
         assert len(parsed) == 1
-        detail, new_tag = get(detail_url, detail_tag)
-        assert new_tag != detail_tag
+        detail, updated_detail_tag = get_updated(detail_url, detail_tag)
+        assert updated_detail_tag != detail_tag
         assert detail["events"][-1]["event_type"] == "span.finished"
+        # Files written by the execution engine may appear after the server starts.
+        run = tmp_path / "runs" / uuid4().hex
+        run.mkdir(parents=True)
+        (run / "goal.json").write_text("{}")
+        _, run_detail_tag = get_updated(detail_url, updated_detail_tag)
+        assert run_detail_tag != updated_detail_tag
+        with pytest.raises(urllib.error.HTTPError) as error:
+            get(list_url, updated_list_tag)
+        assert error.value.code == 304
+
         expanded, _ = get(base + "/api/tasks?limit=20", list_tag)
         assert len(expanded["tasks"]) == 12
         assert not expanded["has_more"]

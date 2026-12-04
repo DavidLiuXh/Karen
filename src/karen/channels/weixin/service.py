@@ -44,6 +44,9 @@ class WeixinChannel:
             restored = self.manager.restore_waiting(self.session)
             self.interaction.focus = restored.task_id
 
+    def queue_reminder(self, entry, text):
+        self.store.scheduled_input(entry.schedule_id, entry.name, text=text)
+
     def submit_scheduled(self, entry, now):
         source = self.store.scheduled_input(entry.schedule_id, entry.name)
         session = self.session.new_request().model_copy(update={"timezone": entry.rule.timezone})

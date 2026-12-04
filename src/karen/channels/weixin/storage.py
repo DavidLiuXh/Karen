@@ -161,11 +161,17 @@ class WeixinStore:
                 self.db.execute("UPDATE inbox SET status='running' WHERE id=?", (row["id"],))
         return row
 
-    def scheduled_input(self, schedule_id, name):
-        """Give every scheduled execution its own durable response/outbox owner."""
-        latest = self.db.execute(
+    def _recent_context_message(self):
+        return self.db.execute(
             "SELECT message FROM inbox WHERE message_id NOT LIKE 'schedule:%' ORDER BY id DESC LIMIT 1"
         ).fetchone()
+
+    def has_reminder_context(self):
+        return self._recent_context_message() is not None
+
+    def scheduled_input(self, schedule_id, name, *, text=None):
+        """Give each scheduled delivery its own durable inbox/outbox owner."""
+        latest = self._recent_context_message()
         if latest is None:
             raise ValueError("SCHEDULE_WEIXIN_CONTEXT_MISSING")
         message = json.loads(latest["message"])
@@ -173,10 +179,12 @@ class WeixinStore:
                   "schedule_id": schedule_id, "schedule_name": name}
         with self.db:
             result = self.db.execute(
-                "INSERT INTO inbox(message_id, message, received_at, status) VALUES (?, ?, ?, 'running')",
+                "INSERT INTO inbox(message_id, message, received_at, status) VALUES (?, ?, ?, ?)",
                 ("schedule:" + uuid4().hex, json.dumps(source, ensure_ascii=False),
-                 datetime.now(UTC).isoformat()),
+                 datetime.now(UTC).isoformat(), "running" if text is None else "done"),
             )
+            if text is not None:
+                self._enqueue_text(result.lastrowid, text)
         return self.db.execute("SELECT * FROM inbox WHERE id=?", (result.lastrowid,)).fetchone()
 
     def recover(self, initial):
@@ -208,16 +216,19 @@ class WeixinStore:
                 UPDATE outbox SET status='superseded' WHERE inbox_id=? AND is_progress=1
                 AND status IN ('pending', 'failed')
             """, (row["id"],))
-            for item in text_items(text):
-                self.db.execute(
-                    "INSERT INTO outbox(inbox_id, client_id, item) VALUES (?, ?, ?)",
-                    (row["id"], uuid4().hex, json.dumps(item, ensure_ascii=False)),
-                )
+            self._enqueue_text(row["id"], text)
             for file in files:
                 self.db.execute(
                     "INSERT INTO outbox(inbox_id, client_id, file_path, file_name) VALUES (?, ?, ?, ?)",
                     (row["id"], uuid4().hex, file["path"], file["name"]),
                 )
+
+    def _enqueue_text(self, inbox_id, text):
+        for item in text_items(text):
+            self.db.execute(
+                "INSERT INTO outbox(inbox_id, client_id, item) VALUES (?, ?, ?)",
+                (inbox_id, uuid4().hex, json.dumps(item, ensure_ascii=False)),
+            )
 
     def next_output(self):
         # Preserve chunk/file ordering even while the head is backing off.

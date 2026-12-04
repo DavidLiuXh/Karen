@@ -252,10 +252,11 @@ RERANK += """
 每条 sources 是共享 sources 表的键，先解引用再判断来源角色、事件时间和证据；
 text_source 表示摘要与该来源 quote 完全相同，摘要从该 quote 读取，不表示缺少内容。
 value 未出现表示与摘要完全相同，不能解释为未知或空值；摘要也可能通过 text_source 引用。
-缺省的可选版本关系表示无该关系，状态、核验状态、断言类型和已有时间/版本关系仍须核对。
-来源表去掉了磁盘路径等定位字段，不改变原始证据的效力；来源 quote_truncated=true
-仍表示证据片段被截断。共享来源或相同文本不表示两条记忆是同一事实，不能忽略状态/时间差异。
-围绕 analysis.search_text、needed_fact_keys 和 entities 所指的记忆需求判断增量价值。
+缺省的可选版本关系、fact_key、event_kind 表示未设置，缺省 scope 表示 global。
+sources_complete、text_truncated 缺省分别表示 true、false。仍须核对记忆状态、核验状态、断言类型、时间和版本关系。
+来源缺省 storage_state 表示 persisted，quote_truncated 缺省表示 false。共享来源或相同文本不等同于同一事实。
+analysis 中缺省 kind、dialogue_dependency、time_mode 分别为 relevance、none、current，
+缺省 requires_task_selection 表示 false。search_text 缺省时沿用 query。结合 entities 和 needed_fact_keys 判断增量价值。
 """
 RERANK += "\n" + RELEVANCE_INSTRUCTION
 

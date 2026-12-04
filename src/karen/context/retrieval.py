@@ -215,6 +215,12 @@ def ranking_records(memories, record_ids):
             ) if key in source}
             if source.get("quote") is None:
                 compact["pointer"] = source["pointer"]
+            if compact.get("storage_state") == "persisted":
+                compact.pop("storage_state")
+            if compact.get("quote_truncated") is False:
+                compact.pop("quote_truncated")
+            if compact.get("sequence") is None:
+                compact.pop("sequence", None)
             # Pointer distinguishes independent evidence within the same event.
             identity = encode([source.get("pointer"), compact])
             if identity not in source_keys:
@@ -234,9 +240,15 @@ def ranking_records(memories, record_ids):
                 record.pop("text")
                 break
         for key in ("valid_from", "valid_to", "conflict_group_id", "supersedes", "corrects",
-                    "related_memory_ids"):
-            if record.get(key) is None or record.get(key) == []:
+                    "related_memory_ids", "fact_key", "event_kind"):
+            if record.get(key) in (None, [], ""):
                 record.pop(key, None)
+        if record.get("scope") == {"kind": "global", "project_id": None}:
+            record.pop("scope")
+        if record.get("sources_complete") is True:
+            record.pop("sources_complete")
+        if record.get("text_truncated") is False:
+            record.pop("text_truncated")
         records.append(record)
     return records, sources
 
@@ -617,11 +629,17 @@ class Retriever:
             for e in state["anchors"]
         ]
         records_input, sources = ranking_records(state["memories"], records)
+        analysis_input = analysis.model_dump(
+            mode="json", exclude_none=True, exclude_defaults=True,
+            exclude={"recall_needed", "recall_reason", "collection_target", "task_status"},
+        )
+        if analysis_input.get("search_text") == state["query"].text:
+            analysis_input.pop("search_text")
         inputs = {
             "query": state["query"].text,
             "current_request_id": state["query"].request_id,
             "current_task_messages": state["query"].current_task_messages,
-            "analysis": analysis.model_dump(mode="json"),
+            "analysis": analysis_input,
             "primary_ids": list(primary),
             "memories": records_input,
             "sources": sources,

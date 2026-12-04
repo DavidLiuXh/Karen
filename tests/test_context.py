@@ -2616,6 +2616,46 @@ async def test_time_collection_preserves_previews_without_semantic_reranking(mem
         assert ("COLLECTION_PREVIEW_LIMIT" in result.degradations) is (count > 50)
 
 
+@pytest.mark.parametrize("needs_history", [False, True])
+async def test_rerank_projects_only_nondefault_query_analysis(memory, monkeypatch, needs_history):
+    service, model = memory
+    original = model.generate
+
+    async def generate(request):
+        response = await original(request)
+        if request.role == "memory_query":
+            response.payload.update(recall_reason="Explain only the lookup")
+            if needs_history:
+                response.payload.update(
+                    search_text="北京",
+                    kind="detail",
+                    dialogue_dependency="needed",
+                    requires_task_selection=True,
+                    time_mode="known_at",
+                    at="2026-02-03T04:05:06Z",
+                )
+        return response
+
+    monkeypatch.setattr(model, "generate", generate)
+    await service.flush(service.submit(event(
+        "我住在北京", occurred_at=datetime(2026, 2, 1, tzinfo=UTC),
+    )))
+    await service.recall(query("我住在哪里？"))
+    request = next(r for r in model.requests if r.role == "memory_rerank")
+    expected = {"needed_fact_keys": ["profile.residence.city"]}
+    if needs_history:
+        expected.update(
+            search_text="北京",
+            kind="detail",
+            dialogue_dependency="needed",
+            requires_task_selection=True,
+            time_mode="known_at",
+            at="2026-02-03T04:05:06Z",
+        )
+    assert request.input_data["analysis"] == expected
+    assert request.input_data["query"] == "我住在哪里？"
+
+
 async def test_ranking_projection_shares_evidence_without_merging_facts(memory):
     from karen.context.retrieval import ranking_records
 
@@ -2640,7 +2680,7 @@ async def test_ranking_projection_shares_evidence_without_merging_facts(memory):
     successor = next(r for r in compact if r["memory_id"] == "1")
     assert successor["supersedes"] == ["0"]
     for record in compact:
-        assert "value" not in record and "text" not in record
+        assert {"value", "text", "scope", "event_kind", "sources_complete", "text_truncated"}.isdisjoint(record)
         assert sources[record["text_source"]]["quote"] == "我住在北京"
         assert sources[record["sources"][0]]["source_role"] == "user"
         assert "recorded_at" in record and "verification_state" in record
@@ -2658,23 +2698,27 @@ async def test_ranking_projection_preserves_source_roles_and_truncation(memory):
     await service.flush(service.submit(event("我住在北京")))
     _, stored, _ = service.storage.snapshot()
     original = next(m for m in stored.values() if m.layer == "m1")
-    user = original.sources[0]
-    assistant = user.model_copy(update={"source_role": "assistant", "storage_state": "failed"})
+    user = original.sources[0].model_copy(update={"sequence": None})
+    assistant = user.model_copy(update={"source_role": "assistant", "storage_state": "failed", "sequence": 12})
     long_source = user.model_copy(update={"quote": "用户的长说明" * 400})
     records = {
         "user": original.model_copy(update={"memory_id": "user", "sources": [user]}),
         "assistant": original.model_copy(update={"memory_id": "assistant", "sources": [assistant]}),
         "long": original.model_copy(update={"memory_id": "long", "sources": [long_source]}),
-        "empty_value": original.model_copy(update={"memory_id": "empty_value", "value": []}),
+        "empty_value": original.model_copy(update={"memory_id": "empty_value", "value": [], "sources": [user]}),
     }
     compact, sources = ranking_records(records, records)
     by_id = {r["memory_id"]: r for r in compact}
     assert len(sources) == 3
     assert by_id["empty_value"]["value"] == []
-    assert sources[by_id["user"]["sources"][0]]["source_role"] == "user"
+    user_evidence = sources[by_id["user"]["sources"][0]]
+    assert user_evidence["source_role"] == "user"
+    assert {"storage_state", "quote_truncated", "sequence"}.isdisjoint(user_evidence)
+    assert by_id["user"]["fact_key"] == original.fact_key
     assistant_evidence = sources[by_id["assistant"]["sources"][0]]
     assert assistant_evidence["source_role"] == "assistant"
     assert assistant_evidence["storage_state"] == "failed"
+    assert assistant_evidence["sequence"] == 12
     assert sources[by_id["long"]["sources"][0]]["quote_truncated"] is True
     assert "text" in by_id["long"]  # Truncated evidence does not replace a summary.
 

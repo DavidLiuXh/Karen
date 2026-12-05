@@ -12,7 +12,7 @@ from contextlib import AsyncExitStack, nullcontext
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from zoneinfo import ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from dynamic_graph import DynamicGraphEngine, EngineConfig, ModelBindings
@@ -45,6 +45,7 @@ from .model.models import (
 from .model.response import terminal_markdown
 from .observability import ObservedModel, Observer
 from .observability.viewer import DEFAULT_PORT, background_server
+from .proactive.service import ProactiveDiscovery
 from .schedule import ScheduledTasks
 from .task import DEFAULT_MAX_CONCURRENT_TASKS, TaskManager
 from .task.console import run_console
@@ -297,6 +298,7 @@ async def register_gmail_tools(engine, resources, resources_guard):
 
 
 async def register_execution_tools(engine, resources, resources_guard):
+    public_web = None
     for tool_factory in (
         file_read_text_tool,
         file_read_text_range_tool,
@@ -325,6 +327,7 @@ async def register_execution_tools(engine, resources, resources_guard):
     if api_key := os.environ.get("DEEPSEEK_API_KEY", "").strip():
         http = await resources.enter_async_context(httpx.AsyncClient(trust_env=False))
         search, fetch = deepseek_web_tools(http, api_key)
+        public_web = search.handler, fetch.handler
         for definition in (
             search, fetch, deepseek_fetch_search_results_tool(search, fetch),
             deepseek_search_followup_tool(search),
@@ -333,6 +336,7 @@ async def register_execution_tools(engine, resources, resources_guard):
     if os.environ.get("TAVILY_API_KEY", "").strip():
         engine.register_tool(resources_guard.independent_read(tavily_search_tool(trust_env=False)))
     await register_gmail_tools(engine, resources, resources_guard)
+    return public_web
 
 
 async def converse(
@@ -341,6 +345,7 @@ async def converse(
     max_concurrent_tasks: int = DEFAULT_MAX_CONCURRENT_TASKS,
     match_workflows: bool = False,
     proactive_todos: bool = False,
+    proactive_discovery: bool = False,
 ) -> int:
     try:
         session = IntentSession(timezone=timezone) if timezone is not None else IntentSession()
@@ -395,12 +400,13 @@ async def converse(
         resources_guard = ExecutionResources(observer)
         engine = DynamicGraphEngine(config=config, models=models)
         weixin_engine = DynamicGraphEngine(config=config, models=models) if wechat and cli else engine
-        await register_execution_tools(engine, resources, resources_guard)
+        public_web = await register_execution_tools(engine, resources, resources_guard)
         if weixin_engine is not engine:
             await register_execution_tools(weixin_engine, resources, resources_guard)
         if not os.environ.get("TAVILY_API_KEY", "").strip():
             print(messages.TAVILY_UNAVAILABLE)
-        memory_model = ObservedModel(deepseek_client(thinking=False), observer)
+        background_model = deepseek_client(thinking=False)
+        memory_model = ObservedModel(background_model, observer)
         memory = create_memory(memory_model, rerank_model=model, observer=observer)
         try:
             await memory.start()
@@ -466,6 +472,14 @@ async def converse(
                 observer=observer, store=task_store,
             )
             todos = TodoConsole(memory.storage, manager, session) if proactive_todos else None
+            discovery = None
+            if proactive_discovery:
+                if public_web is None:
+                    print(messages.PROACTIVE_UNAVAILABLE, file=sys.stderr)
+                else:
+                    discovery = ProactiveDiscovery(
+                        memory.storage, background_model, *public_web, observer, ZoneInfo(session.timezone),
+                    )
             schedules = create_schedules(manager, session, memory_model)
             if schedules is not None:
                 resources.callback(schedules.close)
@@ -495,6 +509,7 @@ async def converse(
                         json_output=json_output,
                         schedules=schedules,
                         **({"todos": todos} if todos is not None else {}),
+                        **({"discovery": discovery} if discovery is not None else {}),
                     )
 
             if channel is None:
@@ -563,6 +578,7 @@ def main() -> None:
                         help=messages.TASK_CONCURRENCY_HELP.format(count=DEFAULT_MAX_CONCURRENT_TASKS))
     parser.add_argument("--match-workflows", action="store_true", help=messages.WORKFLOW_MATCH_HELP)
     parser.add_argument("--proactive-todos", action="store_true", help=messages.TODO_FLAG_HELP)
+    parser.add_argument("--proactive-discovery", action="store_true", help=messages.PROACTIVE_FLAG_HELP)
     parser.add_argument("--no-glow", action="store_true", help=messages.CLI_NO_GLOW_HELP)
     args = parser.parse_args()
     if args.max_concurrent_tasks < 1:
@@ -573,6 +589,8 @@ def main() -> None:
         parser.error(messages.CLI_INVALID_LOGIN_FLAGS)
     if args.proactive_todos and (args.wechat_login or (args.wechat and not args.cli)):
         parser.error(messages.TODO_CLI_ONLY)
+    if args.proactive_discovery and (args.wechat_login or (args.wechat and not args.cli)):
+        parser.error(messages.PROACTIVE_CLI_ONLY)
     if args.wechat and args.json:
         parser.error(messages.CLI_INVALID_JSON_CHANNEL)
     try:
@@ -586,6 +604,8 @@ def main() -> None:
             options["match_workflows"] = True
         if args.proactive_todos:
             options["proactive_todos"] = True
+        if args.proactive_discovery:
+            options["proactive_discovery"] = True
         if args.no_glow:
             options["use_glow"] = False
         if args.max_concurrent_tasks != DEFAULT_MAX_CONCURRENT_TASKS:

@@ -155,7 +155,11 @@ def test_store_lock_prevents_recovery_from_second_process(tmp_path):
         first.close()
 
 
-async def test_history_returns_original_snapshots_for_multiple_deliveries(tmp_path):
+@pytest.mark.parametrize("status,complete", [("COMPLETED", True), ("FAILED", False)])
+async def test_history_returns_original_snapshots_for_multiple_deliveries(tmp_path, status, complete):
+    from karen import Karen
+    from karen.observability import Observer
+
     with TemporaryDirectory(dir="/tmp") as directory:
         root = Path(directory).resolve()
         records = tmp_path / "run" / "artifacts"
@@ -173,18 +177,18 @@ async def test_history_returns_original_snapshots_for_multiple_deliveries(tmp_pa
             }))
             artifacts.append({"path": str(record), "node_id": f"write{i}", "commit_state": "committed"})
         result = RunResult(
-            run_id="files", execution_status="COMPLETED", output_complete=True,
+            run_id="files", execution_status=status, output_complete=complete,
             outputs={"answer": "See the files.", "files": [str(paths[i]) for i in (0, 1, 3)]},
             artifacts=artifacts, recording={"status": "complete", "path": str(records.parent)},
         )
 
         class FileAgent:
             async def advance(self, session, _text, *, task_id, turn_id, **kwargs):
-                return TaskTurn(
-                    session, result, deliverables=store.snapshot(task_id, turn_id, result),
-                )
+                deliveries = presenter._execution_result(result, task_id, turn_id)
+                return TaskTurn(session, result, deliverables=deliveries)
 
         store = TaskStore(tmp_path / "tasks")
+        presenter = Karen(intent=None, engine=None, observer=Observer(), snapshot_deliveries=store.snapshot)
         manager = TaskManager(FileAgent(), store=store)
         task = manager.submit("produce files", IntentSession())
         await manager.drain()

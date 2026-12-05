@@ -563,6 +563,11 @@ async def test_routing_failure_does_not_submit_or_reuse_previous_message_source(
     assert await ui.accept_input("继续", source={"id": 2}) == messages.TASK_ROUTING_FAILED
     assert ui.submitted_source is None and len(task.turns) == 1
     assert task.state == "completed"
+    assert ui.pending is not None and ui.pending[0] == "继续"
+    assert ui.pending[2] == {"id": 2}
+    assert ui.accept(f"/use {task.task_id}") == messages.TASK_ACCEPTED.format(task_id=task.task_id)
+    await manager.drain()
+    assert agent.inputs[-1][1] == "继续"
     await manager.close()
 
 
@@ -580,3 +585,32 @@ async def test_cancelled_round_can_continue_with_fresh_token_and_saved_failure()
     assert task.state == "completed" and not task.token.cancelled
     assert len(task.turns) == 2 and task.turns[0].event.state == "cancelled"
     await manager.close()
+
+
+async def test_implicit_focus_does_not_claim_reply_when_two_tasks_wait():
+    class Router:
+        async def classify(self, session, text, *, waiting_tasks=None):
+            return SimpleNamespace(task_relation="continue")
+
+    agent = Agent()
+    agent.intent = Router()
+    manager = TaskManager(agent)
+    session = IntentSession()
+    ui = TaskInteraction(manager, session)
+    try:
+        first = manager.submit("clarify", session)
+        await next_state(manager, "waiting")
+        second = manager.submit("clarify", session)
+        await next_state(manager, "waiting")
+        ui.focus = second.task_id
+        reply = await ui.accept_input("Markdown")
+        assert reply == messages.TASK_SELECT_OWNER
+        assert ui.pending[0] == "Markdown"
+        assert first.state == second.state == "waiting"
+        agent.release.set()
+        assert ui.accept(f"/use {first.task_id}")
+        await manager.drain()
+        assert first.state == "completed"
+        assert second.state == "waiting"
+    finally:
+        await manager.close()

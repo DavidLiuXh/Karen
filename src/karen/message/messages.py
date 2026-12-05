@@ -105,6 +105,9 @@ TOOL_UNAVAILABLE = "工具服务暂时不可用（HTTP {status}），请稍后�
 TOOL_HTTP_FAILED = "工具服务返回 HTTP {status}，本次调用未完成。"
 
 TASK_FAILED = "任务执行失败。"
+TASK_PARTIAL_FAILURE = "本轮部分完成，后续步骤失败。"
+PARTIAL_FILE_WRITTEN = "已保存文件：{path}"
+PARTIAL_BROWSER_REQUESTED = "已向浏览器发出打开请求：{path}"
 
 TASK_CANCELLED = "任务已取消。"
 
@@ -157,7 +160,7 @@ MEMORY_READ_INCOMPLETE = "本轮记忆读取未能完成。"
 HISTORY_LINK_UNVERIFIED = "关联核验未完成，不能确定所指任务。"
 
 # Concurrent task interaction
-TASK_ROUTING_FAILED = "暂时无法判断这条消息属于哪个任务，请重试，或用 /reply ID 内容、/new 内容明确指定。"
+TASK_ROUTING_FAILED = "暂时无法判断这条消息属于哪个任务，已保留原文。用 /use ID 选中任务，或用 /new 建立新任务。"
 TASK_FINISHED = "[{task_id}] 任务已结束。"
 TASK_CLOSED_LABEL = "已结束"
 TASK_HELP = "/finish ID：结束任务；/new 内容：新任务；/tasks：列表；/use ID：选中任务；/reply ID [内容]：回复或处理已中断的轮次；/cancel ID：取消；/schedule：定时任务；/workflow extract ID：从已完成任务提取流程；/exit：退出。未指定任务且有待回答问题时，请先选择任务。"

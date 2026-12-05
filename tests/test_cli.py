@@ -368,7 +368,7 @@ async def test_cli_registers_and_authorizes_all_available_tools(
     assert "test-key" not in output
 
 
-def test_readable_result_does_not_append_internal_evidence_and_limitations():
+def test_readable_result_includes_public_source_and_delivery_limitation():
     result = RunResult(
         run_id="test-run",
         execution_status="COMPLETED",
@@ -381,8 +381,8 @@ def test_readable_result_does_not_append_internal_evidence_and_limitations():
     )
     displayed = format_result(result)
     assert "HTML 已保存到 /tmp/github.html" in displayed
-    assert displayed == result.outputs["answer"]
-    assert result.outputs["evidence"] and result.outputs["limitations"]
+    assert "https://github.com/trending" in displayed
+    assert "仅确认打开请求已发出。" in displayed
     assert "execution_status" not in displayed and "test-run" not in displayed
 
 

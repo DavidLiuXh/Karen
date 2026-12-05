@@ -30,7 +30,11 @@ class TaskInteraction:
         if (text.strip() and not text.lstrip().startswith("/") and self.pending is None
                 and self.focus is not None and not self.explicit_focus and not task_reference_ids(text)):
             task = self.manager.tasks[self.focus]
-            if task.closed:
+            competing_reply = task.state == "waiting" and any(
+                other.task_id != task.task_id and other.state == "waiting" and not other.closed
+                for other in self.manager.tasks.values()
+            )
+            if task.closed or competing_reply:
                 self.focus = None
             elif task.state not in {"waiting", "interrupted"}:
                 try:
@@ -44,6 +48,9 @@ class TaskInteraction:
                 try:
                     routing = await self.manager.agent.intent.classify(session, text)
                 except (ModelCallError, ValueError, TimeoutError):
+                    if self.pending is not None:
+                        return messages.TASK_SELECT_PENDING
+                    self.pending = (text.strip(), received_at, source)
                     return messages.TASK_ROUTING_FAILED
                 if routing.task_relation == "new":
                     return self.accept("/new " + text, received_at=received_at, source=source, routing=routing)

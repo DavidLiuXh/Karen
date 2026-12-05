@@ -163,6 +163,9 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS todo_daily(
                     id INTEGER PRIMARY KEY CHECK(id=1), day TEXT NOT NULL, checked REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS proactive_checks(
+                    kind TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(kind, key)
+                );
                 CREATE TABLE IF NOT EXISTS files(
                     relative_file TEXT PRIMARY KEY, watermark INTEGER NOT NULL
                 );
@@ -543,6 +546,40 @@ class Storage:
                 row["memory_id"]: dict(row) for row in conn.execute("SELECT * FROM embeddings")
             }
             return revision, memories, vectors
+
+    def proactive_profile(self, now: datetime):
+        """Return a bounded view of current, user-backed global facts."""
+        profile = {}
+        with self.connection() as conn:
+            rows = conn.execute("""
+                SELECT body FROM memories WHERE layer='m1'
+                AND json_extract(body, '$.state')='active'
+                AND json_extract(body, '$.verification_state')='supported'
+                AND json_extract(body, '$.scope.kind')='global'
+                AND EXISTS (SELECT 1 FROM json_each(body, '$.sources')
+                            WHERE json_extract(value, '$.source_role')='user')
+                ORDER BY row_number() OVER (
+                    PARTITION BY CASE
+                        WHEN lower(json_extract(body, '$.fact_key')) LIKE '%skill%' THEN 'skill'
+                        WHEN lower(json_extract(body, '$.fact_key')) LIKE '%preference%' THEN 'preference'
+                        WHEN lower(json_extract(body, '$.fact_key')) LIKE '%goal%' THEN 'goal'
+                        ELSE 'background'
+                    END ORDER BY json_extract(body, '$.revision') DESC, memory_id
+                ), json_extract(body, '$.revision') DESC, memory_id
+            """)
+            for row in rows:
+                memory = StoredMemory.model_validate_json(row["body"])
+                if memory.valid_from and now < memory.valid_from.bounds()[0]:
+                    continue
+                if memory.valid_to and now >= memory.valid_to.bounds()[0]:
+                    continue
+                profile[memory.memory_id] = {
+                    "topic": memory.fact_key[:120], "text": memory.text[:320],
+                    "recorded_at": memory.recorded_at.isoformat(), "revision": memory.revision,
+                }
+                if len(profile) == 20:
+                    break
+        return profile
 
     def keyword_ranks(self, query: str, *, limit: int = 100):
         words = terms(query)[:64]

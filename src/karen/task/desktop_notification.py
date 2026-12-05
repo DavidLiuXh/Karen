@@ -23,8 +23,8 @@ async def notify_desktop(text: str, title: str) -> bool | None:
         return False
     try:
         return await asyncio.wait_for(process.wait(), timeout=5) == 0
-    except TimeoutError:
+    except (TimeoutError, asyncio.CancelledError):
         with suppress(ProcessLookupError):
             process.kill()
         await process.wait()
-        return False
+        raise

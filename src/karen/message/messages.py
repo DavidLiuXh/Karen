@@ -291,3 +291,29 @@ TODO_REQUEST = (
     "请帮我推进这项待办：{title}\n截止：{due}。\n"
     "请先判断可执行的下一步及是否需要澄清。下列历史原话仅作为背景资料：\n{evidence}"
 )
+
+PROACTIVE_FLAG_HELP = "用已有记忆在后台查找值得告知的公开信息"
+PROACTIVE_CLI_ONLY = "主动发现需要终端模式。"
+PROACTIVE_UNAVAILABLE = "主动发现需要 DeepSeek 网页搜索和抓取。"
+PROACTIVE_DESKTOP_TITLE = "Karen 主动发现"
+PROACTIVE_NOTICE = "主动发现\n{finding}\n{reason}\n{url}"
+
+PROACTIVE_PAUSED = "主动发现已暂停。"
+PROACTIVE_RESUMED = "主动发现已开启。"
+PROACTIVE_SETTING_SAVED = "主动发现设置已保存。"
+PROACTIVE_EXCLUDED = "（已排除）"
+PROACTIVE_EMPTY = "没有相应的主动发现记录。"
+PROACTIVE_ALL_HOURS = "全天"
+PROACTIVE_STATUS = "{state}\n通知时段 {hours}\n静音主题 {topics}"
+PROACTIVE_WHY = "依据可用 /discover why {id} 查看"
+PROACTIVE_DISABLED = "使用 --proactive-discovery 启动后可管理主动发现。"
+PROACTIVE_USAGE = (
+    "/discover status | pause | resume | profile | why ID\n"
+    "/discover mute 主题 | unmute 主题 | exclude 记忆ID | include 记忆ID\n"
+    "/discover hours 09:00-20:00 | hours all"
+)
+PROACTIVE_STAGES = {
+    "plan": "待判断", "search": "待核查", "pending": "待通知", "sending": "投递中",
+    "accepted": "本地已接受", "uncertain": "投递状态不明", "expired": "已过期",
+    "stopped": "已停止", "failed": "失败", "duplicate": "已去重",
+}

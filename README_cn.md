@@ -34,7 +34,7 @@
 /schedule 每天中午12点整理最新科技新闻。
 ```
 
-Karen 仍在持续开发中。任务效果取决于可用工具和模型判断，目前尚不支持主动发现任务。
+Karen 仍在持续开发中。任务效果取决于可用工具和模型判断，终端可选用已有记忆主动查找并通知你相关的公开信息。
 
 ## 架构
 
@@ -156,6 +156,10 @@ uv run --env-file .env karen --observe
 定时规则会跨重启保存，但**仅在 Karen 运行期间触发**，错过的周期不会补跑。
 
 通过 `uv run --env-file .env karen --proactive-todos` 启动后，Karen 会从新的终端对话中发现明确承诺。每天当地时间 09:00 后展示最多五条建议，当日 09:00 后首次启动时也会检查。用 `/todo` 查看待办，`/todo accept ID` 提交任务，`/todo done ID` 标记完成，或用 `/todo dismiss ID` 停止提醒。
+
+使用 `uv run --env-file .env karen --proactive-discovery` 开启主动发现。Karen 根据当前有效、有用户依据的长期记忆发现跟进机会，再核查公开来源。每个当地日期规划一次，最多选择三个不同兴趣方向的机会。未过期的机会可以复查，未完成的工作下次运行时可以恢复。通知通过终端和 macOS 通知中心投递，每个当地日期最多推送三条新发现。此功能使用 DeepSeek 模型、搜索及抓取。
+
+用 `/discover status` 查看近期记录，`/discover pause` 和 `/discover resume` 暂停或恢复，`/discover mute 主题` 和 `unmute 主题` 管理主题静音，`/discover hours 09:00-20:00` 或 `hours all` 设置通知时段。`/discover profile` 列出可用于判断的记忆，`/discover exclude ID` 或 `include ID` 控制哪些记忆可提供给模型。搜索服务收到公开检索词。通知中的 `/discover why ID` 可查看推送依据。
 
 可[单独配置 OAuth](docs/GMAIL.md) 启用 Gmail 只读访问；持续新邮件监测尚未实现。
 

@@ -13,7 +13,8 @@ from .interaction import TaskInteraction
 
 async def run_console(
     manager, session, *, read_input, display, json_output=False, schedules=None,
-    todos=None, on_task_accepted=None, on_task_finished=None, display_task=None, on_focus_changed=None,
+    todos=None, discovery=None, on_task_accepted=None, on_task_finished=None, display_task=None,
+    on_focus_changed=None,
 ):
     interaction = TaskInteraction(manager, session, allow_reminders=schedules is not None)
     exit_code = 0
@@ -87,6 +88,7 @@ async def run_console(
 
     consumer = asyncio.create_task(deliver())
     todo_runner = None
+    discovery_runner = None
     desktop_notifications = set()
     try:
 
@@ -99,18 +101,25 @@ async def run_console(
             else:
                 display(text)
 
-        async def send_desktop_reminder(text):
-            if await notify_desktop(text, messages.SCHEDULE_DESKTOP_TITLE) is False:
-                manager.observer.emit("schedule.desktop_notification_failed", status="failed")
+        async def send_desktop(text, title, failure_event):
+            try:
+                result = await notify_desktop(text, title)
+            except TimeoutError:
+                result = False
+            if result is False:
+                manager.observer.emit(failure_event, status="failed")
 
-        def reminder_notice(text):
+        def desktop_notice(text, *, title, failure_event):
             notice(text)
-            pending = asyncio.create_task(send_desktop_reminder(text))
+            pending = asyncio.create_task(send_desktop(text, title, failure_event))
             desktop_notifications.add(pending)
             pending.add_done_callback(desktop_notifications.discard)
 
         if schedules is not None:
-            schedules.notification = reminder_notice
+            schedules.notification = lambda text: desktop_notice(
+                text, title=messages.SCHEDULE_DESKTOP_TITLE,
+                failure_event="schedule.desktop_notification_failed",
+            )
             storage = getattr(getattr(manager.agent, "memory", None), "storage", None)
             if storage is not None:
                 schedules.close_reminder_todo = TodoStore(storage).dismiss_reminder
@@ -123,6 +132,11 @@ async def run_console(
         notice(messages.CLI_WELCOME if display_task is not None else messages.TASK_HELP)
         if todos is not None:
             todo_runner = asyncio.create_task(todos.run(notice))
+        if discovery is not None:
+            async def deliver_discovery_desktop(text):
+                return await notify_desktop(text, messages.PROACTIVE_DESKTOP_TITLE)
+
+            discovery_runner = asyncio.create_task(discovery.run(notice, desktop=deliver_discovery_desktop))
         while True:
             reader = asyncio.create_task(read_input())
             try:
@@ -149,6 +163,14 @@ async def run_console(
                 await flush_events()
                 return exit_code
             response = await schedules.handle(text) if schedules is not None else None
+            if response is None and text.split()[:1] == ["/discover"]:
+                if discovery is None:
+                    response = messages.PROACTIVE_DISABLED
+                else:
+                    try:
+                        response = discovery.handle(text)
+                    except (OSError, sqlite3.Error):
+                        response = messages.PROACTIVE_UNAVAILABLE
             if response is None and text.split()[:1] == ["/todo"]:
                 response = await todos.handle(text) if todos is not None else messages.TODO_DISABLED
             if response is None:
@@ -157,6 +179,8 @@ async def run_console(
                 )
                 if text.strip() == "/help" and todos is not None:
                     response += "\n" + messages.TODO_USAGE
+                if text.strip() == "/help" and discovery is not None:
+                    response += "\n" + messages.PROACTIVE_USAGE
                 if on_focus_changed is not None:
                     on_focus_changed(interaction.focus)
                 if on_task_accepted is not None and interaction.submitted_task_id is not None:
@@ -168,9 +192,10 @@ async def run_console(
             # Fairness also matters for redirected input that returns without yielding.
             await asyncio.sleep(0)
     finally:
-        if todo_runner is not None:
-            todo_runner.cancel()
-            await asyncio.gather(todo_runner, return_exceptions=True)
+        runners = [runner for runner in (todo_runner, discovery_runner) if runner is not None]
+        for runner in runners:
+            runner.cancel()
+        await asyncio.gather(*runners, return_exceptions=True)
         if schedules is not None:
             await schedules.stop()
         if desktop_notifications:

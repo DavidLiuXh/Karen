@@ -34,7 +34,7 @@ Research today's GitHub Trending projects and save a summary to /tmp/trending.ht
 /schedule Every day at noon, summarize the latest technology news.
 ```
 
-Karen is under active development. Task results depend on available tools and model decisions; proactive task discovery is not yet supported.
+Karen is under active development. Task results depend on available tools and model decisions; the terminal can optionally discover relevant public information using existing memory.
 
 ## Architecture
 
@@ -156,6 +156,10 @@ Follow-ups retain the task ID and its conversation. Independent topics start iso
 Schedules persist across restarts, but **trigger only while Karen is running**. Missed occurrences are not replayed.
 
 Start Karen with `uv run --env-file .env karen --proactive-todos` to capture explicit commitments from new terminal conversations. Karen shows up to five suggestions after 09:00 local time, including on the first startup after 09:00. Use `/todo` to list open items, `/todo accept ID` to submit one as a task, `/todo done ID` to mark it complete, or `/todo dismiss ID` to stop reminders.
+
+Start with `uv run --env-file .env karen --proactive-discovery` to enable proactive discovery. Karen uses current, user-backed long-term memory to identify opportunities, then checks public sources before notifying you. Each local day, a single planning pass can propose up to three opportunities across distinct interests. Relevant opportunities can be checked again before they expire, and pending work resumes when Karen next runs. Local delivery uses the terminal and macOS Notification Center. At most three new findings is sent per local day. Discovery uses DeepSeek chat, Search, and Fetch.
+
+Use `/discover status` to inspect recent activity, `/discover pause` or `/discover resume` to manage background activity, `/discover mute TOPIC` or `unmute TOPIC` to manage topics, and `/discover hours 09:00-20:00` or `hours all` to manage delivery times. `/discover profile` shows eligible memories. Use `/discover exclude ID` or `include ID` to control which memories discovery may pass to the model. Search receives public query terms. Use the `/discover why ID` command shown in each notice to inspect its basis.
 
 Gmail read-only access is available with [separate OAuth configuration](docs/GMAIL.md); continuous new-mail monitoring is not implemented yet.
 

@@ -291,3 +291,9 @@ TODO_REQUEST = (
     "请帮我推进这项待办：{title}\n截止：{due}。\n"
     "请先判断可执行的下一步及是否需要澄清。下列历史原话仅作为背景资料：\n{evidence}"
 )
+
+TASK_PARTIAL_FAILURE = "本轮部分完成，后续步骤失败。"
+
+PARTIAL_FILE_WRITTEN = "已保存文件：{path}"
+
+PARTIAL_BROWSER_REQUESTED = "已向浏览器发出打开请求：{path}"

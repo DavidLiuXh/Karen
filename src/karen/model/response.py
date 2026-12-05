@@ -137,10 +137,24 @@ def committed_file_operations(result: RunResult):
 FILE_WRITE_CAPABILITIES = {"file.write_text@1.0.0", "file.edit_text@1.0.0"}
 
 
+def _completed_file_operations(result: RunResult) -> list[str]:
+    operations = []
+    paths = result.outputs.get("files")
+    declared = {path for path in paths if isinstance(path, str)} if isinstance(paths, list) else None
+    for capability, output in committed_file_operations(result):
+        if capability in FILE_WRITE_CAPABILITIES and type(output.get("bytes_written")) is int:
+            if declared is None or output["path"] in declared:
+                operations.append(messages.PARTIAL_FILE_WRITTEN.format(path=output["path"]))
+        elif capability == "browser.open_local_page@1.0.0" and output.get("launch_requested") is True:
+            operations.append(messages.PARTIAL_BROWSER_REQUESTED.format(path=output["path"]))
+    return list(dict.fromkeys(operations))
+
+
 def format_result(result: RunResult) -> str:
     lines = []
     if result.execution_status == "FAILED":
-        lines.append(messages.TASK_FAILED)
+        completed = _completed_file_operations(result)
+        lines.extend([messages.TASK_PARTIAL_FAILURE, *completed] if completed else [messages.TASK_FAILED])
     elif result.execution_status == "CANCELLED":
         lines.append(messages.TASK_CANCELLED)
     elif not result.output_complete:

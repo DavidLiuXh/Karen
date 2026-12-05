@@ -687,8 +687,7 @@ class Karen:
                 "business_acceptance": "not_evaluated",
             },
         )
-        if (self.snapshot_deliveries is not None and task_id and turn_id
-                and result.execution_status == "COMPLETED" and result.output_complete):
+        if self.snapshot_deliveries is not None and task_id and turn_id:
             return self.snapshot_deliveries(task_id, turn_id, result)
         return ()
 

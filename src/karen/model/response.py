@@ -153,7 +153,7 @@ def format_result(result: RunResult) -> str:
             lines.append(messages.PARTIAL_ANSWER)
         lines.append(_format_inline_items(answer))
     for name, value in result.outputs.items():
-        if has_answer and name in {"answer", "evidence", "limitations"}:
+        if has_answer and name == "answer":
             continue
         if name in {"evidence", "limitations"} and value == []:
             continue
@@ -164,16 +164,39 @@ def format_result(result: RunResult) -> str:
                 isinstance(item, dict) and "source" in item and "text" in item for item in value
             )
         ):
-            lines.append(messages.SOURCES_LABEL)
-            lines.extend(messages.SOURCE_ITEM.format(source=item['source'], text=item['text']) for item in value)
+            sources = [
+                item for item in value
+                if not has_answer or (
+                    isinstance(item["source"], str)
+                    and item["source"].lower().startswith(("https://", "http://"))
+                    and item["source"] not in answer
+                )
+            ]
+            if sources:
+                lines.append(messages.SOURCES_LABEL)
+                lines.extend(messages.SOURCE_ITEM.format(source=item["source"], text=item["text"])
+                             for item in sources)
         elif (
             name == "limitations"
             and isinstance(value, list)
             and all(isinstance(item, dict) and "description" in item for item in value)
         ):
-            lines.append(messages.LIMITATIONS_LABEL)
-            lines.extend(messages.LIMITATION_ITEM.format(description=item['description']) for item in value)
+            descriptions = [
+                str(item["description"]) for item in value
+                if not has_answer or (
+                    isinstance(item["description"], str)
+                    and item["description"].strip()
+                    and item["description"] not in answer
+                    and not re.fullmatch(r"[A-Z][A-Z0-9_]*", item["description"].strip())
+                )
+            ]
+            if descriptions:
+                lines.append(messages.LIMITATIONS_LABEL)
+                lines.extend(messages.LIMITATION_ITEM.format(description=text)
+                             for text in dict.fromkeys(descriptions))
         else:
+            if has_answer and name in {"evidence", "limitations"}:
+                continue
             text = (
                 value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
             )

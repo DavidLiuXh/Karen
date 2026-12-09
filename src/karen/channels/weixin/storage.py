@@ -187,10 +187,12 @@ class WeixinStore:
                 self._enqueue_text(result.lastrowid, text)
         return self.db.execute("SELECT * FROM inbox WHERE id=?", (result.lastrowid,)).fetchone()
 
-    def recover(self, initial):
+    def recover(self, initial, *, settled=None):
         # Execution cannot be made exactly-once across process death. Fail closed instead of replay.
         rows = self.db.execute("SELECT * FROM inbox WHERE status='running' ORDER BY id").fetchall()
         for row in rows:
+            if settled is not None and settled(row):
+                continue
             self.finish(row, self.session(initial),
                         messages.WEIXIN_INTERRUPTED, record=False)
         return len(rows)

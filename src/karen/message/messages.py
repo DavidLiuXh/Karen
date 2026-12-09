@@ -62,6 +62,8 @@ CLI_TERMINAL_HELP = "启用终端对话，可与 --wechat 同时使用"
 CLI_WECHAT_HELP = "通过个人微信对话，首次启动扫码绑定"
 
 CLI_WECHAT_LOGIN_HELP = "仅扫码绑定或刷新微信凭据，不启动模型"
+CLI_WEIXIN_SHARED_TASKS_HELP = "显式允许已绑定的个人微信与终端共用任务历史"
+CLI_WEIXIN_SHARED_TASKS_FLAGS = "--share-tasks-with-weixin 必须与 --cli 和 --wechat 一起使用。"
 
 CLI_OBSERVE_HELP = "同时启动本地观测页面，默认端口 {port}，可指定其他端口"
 
@@ -85,6 +87,9 @@ WEIXIN_INTERRUPTED = "上次处理因进程中断而停止，无法确认任务�
 WEIXIN_REQUEUED = "已重新排队 {count} 条未送达消息。"
 
 WEIXIN_QUEUE_STATUS = "待处理任务：{pending_tasks}；待发送消息：{pending_messages}；发送失败：{failed_messages}。发送失败可用 /retry 重试，不会重做任务。"
+WEIXIN_FILES_USAGE = "用法：/files 任务ID，用于再次发送已保存的文件。"
+WEIXIN_FILES_NONE = "[{task_id}] 没有可发送的已保存文件；未重新执行任务。"
+WEIXIN_FILES_QUEUED = "[{task_id}] 已将 {count} 个已保存文件加入发送队列；未重新执行任务。"
 
 WEIXIN_MODEL_FAILED = "本轮未完成（{code}）。"
 

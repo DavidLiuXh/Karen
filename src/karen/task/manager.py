@@ -1,6 +1,7 @@
 """Independent task sessions, bounded admission, cancellation and turn events."""
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass, field, replace
@@ -68,6 +69,9 @@ class TaskManager:
         self.observer = observer or Observer()
         self.tasks: dict[str, ManagedTask] = {}
         self.events = asyncio.Queue()
+        self._weixin_events = None
+        self._weixin_agent = None
+        self._weixin_owner_key = None
         self._slots = asyncio.Semaphore(max_concurrent)
         self._closed = False
         self.store = store
@@ -78,6 +82,27 @@ class TaskManager:
                     state=row["state"], error=row["error"], turn_count=row["turn_no"],
                     restored_execution=row["state"] == "completed" and bool(row["run_id"]),
                 )
+
+    def attach_weixin(self, agent, account_id, owner_id):
+        """Share the task ledger only with one bound personal Weixin account."""
+        if self.store is None or self._weixin_events is not None:
+            raise ValueError("TASK_WEIXIN_ATTACH_INVALID")
+        owner_key = hashlib.sha256(json.dumps([account_id, owner_id]).encode()).hexdigest()
+        self.store.bind_weixin(owner_key)
+        self._weixin_owner_key = owner_key
+        self._weixin_agent = agent
+        self._weixin_events = asyncio.Queue()
+        return self._weixin_events
+
+    def _weixin_source_key(self, source):
+        if self._weixin_owner_key is None or not isinstance(source, sqlite3.Row):
+            return None
+        return hashlib.sha256(
+            json.dumps([self._weixin_owner_key, source["message_id"]]).encode(),
+        ).hexdigest()
+
+    def settled_weixin_input(self, source):
+        return self.store.settled_input(self._weixin_source_key(source))
 
     def session_for(self, task):
         if task.session is None:
@@ -180,7 +205,16 @@ class TaskManager:
             if (task.closed or task.state in {"queued", "running"}
                     or (task.runner is not None and not task.runner.done())):
                 raise ValueError("TASK_NOT_WAITING")
+        channel_context = session.user_context
         session = self.session_for(task)
+        source_key = self._weixin_source_key(source)
+        agent = self._weixin_agent if source_key is not None else self.agent
+        if self._weixin_agent is not None:
+            # Retain task identity and history, but not the old channel's delivery instructions.
+            flags = ("reply_channel", "file_delivery", "cli_file_deliveries")
+            user_context = {k: v for k, v in session.user_context.items() if k not in flags}
+            user_context.update({k: channel_context[k] for k in flags if k in channel_context})
+            session = session.model_copy(update={"user_context": user_context})
         if session.bound_workflow_id is not None and task_id in self.tasks and requeue_turn_id is None:
             session = session.model_copy(update={"bound_workflow_id": None})
         turn_id = requeue_turn_id or uuid4().hex
@@ -189,6 +223,9 @@ class TaskManager:
             try:
                 if resume_run_id is not None:
                     session = self.store.execution_session(turn_id)
+                    if self._weixin_agent is not None:
+                        if session.user_context.get("reply_channel") != channel_context.get("reply_channel"):
+                            raise ValueError("TASK_RESUME_CHANNEL_MISMATCH")
                 elif task.state == "interrupted":
                     interrupted = []
                     for row in self.store.interrupted_suffix(task_id):
@@ -207,10 +244,11 @@ class TaskManager:
                 if requeue_turn_id is None:
                     self.store.enqueue(
                         task_id, task.title, session, turn_id, text, received_at, task.turn_count + 1,
+                        **({'source_key': source_key} if source_key is not None else {}),
                     )
                     task.turn_count += 1
                 else:
-                    self.store.requeue(task_id, requeue_turn_id, run_id=resume_run_id)
+                    self.store.requeue(task_id, requeue_turn_id, run_id=resume_run_id, source_key=source_key)
             except (OSError, sqlite3.Error) as exc:
                 raise TaskStorageError("TASK_STORAGE_UNAVAILABLE") from exc
         self.tasks[task_id] = task
@@ -221,7 +259,7 @@ class TaskManager:
         task.current_input = text
         task.runner = asyncio.create_task(
             self._run(
-                task, session, turn_id, text, received_at, source, routing, resume_run_id,
+                task, session, turn_id, text, received_at, source, routing, resume_run_id, agent,
                 capture_todo=source == TODO_USER_INPUT and requeue_turn_id is None,
                 allow_reminder=allow_reminder,
             )
@@ -252,7 +290,7 @@ class TaskManager:
         )
 
     async def _run(
-        self, task, session, turn_id, text, received_at, source, routing, resume_run_id,
+        self, task, session, turn_id, text, received_at, source, routing, resume_run_id, agent,
         *, capture_todo=False, allow_reminder=False,
     ):
         blocked_node = None
@@ -267,12 +305,12 @@ class TaskManager:
                 self._observe(task)
                 with self.observer.span("task.turn", task_id=task.task_id, turn_id=turn_id):
                     if resume_run_id is not None:
-                        turn = await self.agent.resume_execution(
+                        turn = await agent.resume_execution(
                             session, run_id=resume_run_id, task_id=task.task_id, turn_id=turn_id,
                             cancellation_token=task.token,
                         )
                     else:
-                        turn = await self.agent.advance(
+                        turn = await agent.advance(
                             session, text, received_at=received_at, cancellation_token=task.token,
                             continue_task=bool(session.messages or session.questions),
                             task_id=task.task_id, turn_id=turn_id,
@@ -354,7 +392,8 @@ class TaskManager:
             task.turn_count += 1
         task.turns.append(TaskRound(event.turn_id, text, received_at, event))
         self._observe(task)
-        self.events.put_nowait(event)
+        target = self._weixin_events if self._weixin_source_key(event.source) is not None else self.events
+        target.put_nowait(event)
 
     def cancel(self, task_id, *, finish_memory=True):
         task = self.tasks[task_id]

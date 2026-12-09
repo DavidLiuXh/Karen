@@ -16,6 +16,7 @@ from ...message import messages
 from ...model.response import format_task_event
 from ...schedule import ScheduledTasks
 from ...task import DEFAULT_MAX_CONCURRENT_TASKS, TaskInteraction, TaskManager
+from ...task.storage import MAX_DELIVERY_FILES
 from . import instructions as prompt_text
 from . import media
 from .api import WeixinError, retry_delay
@@ -24,23 +25,27 @@ from .instructions import FILE_DELIVERY_INSTRUCTION
 
 class WeixinChannel:
     def __init__(self, *, agent, client, store, credentials, initial_session, observer,
-                 max_concurrent_tasks=DEFAULT_MAX_CONCURRENT_TASKS, schedule_model=None):
+                 max_concurrent_tasks=DEFAULT_MAX_CONCURRENT_TASKS, schedule_model=None, manager=None):
         self.agent, self.client, self.store = agent, client, store
         self.credentials, self.observer = credentials, observer
-        saved = store.session(initial_session)
+        self.shared_tasks = manager is not None
+        saved = initial_session if self.shared_tasks else store.session(initial_session)
         self.session = saved.model_copy(update={
             "timezone": initial_session.timezone,
             "user_context": {**saved.user_context, "reply_channel": "weixin",
                              "file_delivery": FILE_DELIVERY_INSTRUCTION},
         })
 
-        self.manager = TaskManager(agent, max_concurrent=max_concurrent_tasks, observer=observer)
-        self.interaction = TaskInteraction(self.manager, self.session)
+        self.manager = (manager if self.shared_tasks
+                        else TaskManager(agent, max_concurrent=max_concurrent_tasks, observer=observer))
+        self.events = (self.manager.attach_weixin(agent, credentials.account_id, credentials.owner_id)
+                       if self.shared_tasks else self.manager.events)
+        self.interaction = TaskInteraction(self.manager, self.session, routing_agent=agent)
         self.schedules = (ScheduledTasks(
             root_dir=store.root / "schedules", manager=self.manager, session=self.session,
             model=schedule_model, submit=self.submit_scheduled,
         ) if schedule_model is not None else None)
-        if self.session.questions:
+        if not self.shared_tasks and self.session.questions:
             restored = self.manager.restore_waiting(self.session)
             self.interaction.focus = restored.task_id
 
@@ -64,7 +69,9 @@ class WeixinChannel:
         self.observer.emit(f"weixin.{kind}", status=status, data=data)
 
     async def run(self):
-        recovered = self.store.recover(self.session)
+        recovered = self.store.recover(
+            self.session, settled=self.recover_settled if self.shared_tasks else None,
+        )
         if self.schedules is not None:
             await self.schedules.start()
         with self.observer.span("weixin.channel"):
@@ -81,8 +88,9 @@ class WeixinChannel:
         finally:
             if self.schedules is not None:
                 await self.schedules.stop()
-            await self.manager.close()
-            joined = asyncio.create_task(self.manager.events.join())
+            if not self.shared_tasks:
+                await self.manager.close()
+            joined = asyncio.create_task(self.events.join())
             try:
                 await asyncio.wait({joined, tasks[2]}, return_when=asyncio.FIRST_COMPLETED)
             finally:
@@ -156,6 +164,45 @@ class WeixinChannel:
             raise WeixinError("WEIXIN_MESSAGE_TOO_LARGE")
         return content
 
+    async def resend_files(self, row, text):
+        parts = text.split()
+        if len(parts) != 2:
+            response, files = messages.WEIXIN_FILES_USAGE, []
+        elif parts[1] not in self.manager.tasks:
+            response, files = messages.TASK_UNKNOWN, []
+        else:
+            task_id = parts[1]
+            response, files = messages.WEIXIN_FILES_NONE.format(task_id=task_id), []
+            history = list(self.manager.store.history(task_id))
+            for turn in reversed(history):
+                entries = json.loads(turn["deliverables_json"])
+                snapshots = [entry for entry in entries if entry["kind"] == "file"]
+                prepared = self.store.files_for(turn["run_id"]) if turn["run_id"] else ()
+                if not (snapshots or prepared):
+                    continue
+                # Prefer the channel's prepared copies, avoiding duplicate attachments.
+                if prepared:
+                    files = list(prepared[:MAX_DELIVERY_FILES])
+                else:
+                    for index, entry in enumerate(snapshots[:MAX_DELIVERY_FILES]):
+                        if not entry["available"]:
+                            continue
+                        try:
+                            content = await asyncio.to_thread(
+                                self.manager.store.read_snapshot, task_id, turn["turn_id"], entry,
+                            )
+                            path = await asyncio.to_thread(
+                                media.save_file, self.store.root / "replayed" / str(row["id"]) / str(index),
+                                content, entry["name"],
+                            )
+                        except (OSError, ValueError):
+                            continue
+                        files.append({"path": str(path), "name": path.name})
+                if files:
+                    response = messages.WEIXIN_FILES_QUEUED.format(task_id=task_id, count=len(files))
+                break
+        self.store.finish(row, self.session, response, files=files, record=False)
+
     async def process(self):
         while True:
             row = self.store.next_input()
@@ -172,6 +219,9 @@ class WeixinChannel:
                         if response is not None:
                             self.store.finish(row, self.session, response, record=False)
                             continue
+                    if self.shared_tasks and text.split()[:1] == ["/files"]:
+                        await self.resend_files(row, text)
+                        continue
                     if text == "/retry":
                         count = self.store.retry_failed(message["context_token"])
                         self.store.finish(row, self.session, messages.WEIXIN_REQUEUED.format(count=count), record=False)
@@ -188,12 +238,15 @@ class WeixinChannel:
                     response = await self.interaction.accept_input(
                         text, received_at=datetime.fromisoformat(row["received_at"]), source=row,
                     )
-                    if text.startswith(("/cancel ", "/finish ")):
+                    if not self.shared_tasks and text.startswith(("/cancel ", "/finish ")):
                         cancelled = self.manager.tasks.get(text.partition(" ")[2])
                         if cancelled is not None:
                             self.session = cancelled.session.new_request() if cancelled.closed else cancelled.session
                     origin = self.interaction.submitted_source
-                    if origin is not None and origin["id"] == row["id"]:
+                    pending = self.interaction.pending
+                    retained = (self.shared_tasks and pending is not None
+                                and pending[2] is not None and pending[2]["id"] == row["id"])
+                    if retained or (origin is not None and origin["id"] == row["id"]):
                         self.store.notice(row, response)
                     else:
                         self.store.finish(row, self.session, response, record=False)
@@ -207,28 +260,54 @@ class WeixinChannel:
                                       messages.WEIXIN_TURN_FAILED.format(code=code), record=False)
                 # Unexpected exceptions and cancellation leave 'running' for explicit recovery.
 
+    def result_text(self, source, task_id, state, answer):
+        text = messages.TASK_EVENT.format(
+            task_id=task_id, state=messages.TASK_STATE_LABELS[state], text=answer,
+        )
+        message = json.loads(source["message"])
+        if "schedule_id" in message:
+            text = messages.SCHEDULE_EVENT.format(
+                schedule_id=message["schedule_id"], name=message["schedule_name"], text=text,
+            )
+        return text
+
+    def recover_settled(self, source):
+        # The task DB commits first. Rebuild the outbox from the exact settled turn,
+        # without running it again or borrowing the latest session from another turn.
+        row = self.manager.settled_weixin_input(source)
+        if row is None:
+            return False
+        entries = json.loads(row["deliverables_json"])
+        answer = next(entry["text"] for entry in entries if entry["kind"] == "text")
+        session = IntentSession.model_validate_json(row["delivery_session"])
+        files = self.store.files_for(row["run_id"]) if row["run_id"] and row["state"] != "cancelled" else ()
+        self.store.finish(
+            source, session, self.result_text(source, row["task_id"], row["state"], answer),
+            files=files, trace_id=row["trace_id"],
+            record=bool(row["run_id"] or (row["state"] == "completed" and session.reply)),
+        )
+        return True
+
     async def task_results(self):
         while True:
-            event = await self.manager.events.get()
+            event = await self.events.get()
             try:
                 if self.schedules is not None:
                     self.schedules.record_event(event)
-                text = messages.TASK_EVENT.format(
-                    task_id=event.task_id, state=messages.TASK_STATE_LABELS[event.state], text=format_task_event(event),
+                text = self.result_text(
+                    event.source, event.task_id, event.state, format_task_event(event),
                 )
-                source_message = json.loads(event.source["message"])
-                if "schedule_id" in source_message:
-                    text = messages.SCHEDULE_EVENT.format(
-                        schedule_id=source_message["schedule_id"],
-                        name=source_message["schedule_name"], text=text,
-                    )
                 turn = event.turn
                 session = turn.session if turn is not None else self.manager.tasks[event.task_id].session
                 if self.manager.tasks[event.task_id].closed:
                     session = session.new_request()
-                self.session = session
+                if not self.shared_tasks:
+                    self.session = session
                 files = ()
-                if turn is not None and turn.result is not None and event.state == "completed":
+                deliver_files = (event.state == "completed" or
+                                 (self.shared_tasks and event.state == "failed"
+                                  and event.error != "TASK_RESULT_NOT_SAVED"))
+                if turn is not None and turn.result is not None and deliver_files:
                     files = self.store.files_for(turn.result.run_id)
                 self.store.finish(event.source, session, text, files=files,
                                   trace_id=turn.trace_id if turn else None,
@@ -236,7 +315,7 @@ class WeixinChannel:
                 self.event("processed", task_id=event.task_id, state=event.state,
                            attachments=len(files))
             finally:
-                self.manager.events.task_done()
+                self.events.task_done()
 
     async def set_typing(self, message, *, active):
         with suppress(WeixinError, TimeoutError):

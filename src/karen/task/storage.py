@@ -65,12 +65,18 @@ class TaskStore:
                     run_id TEXT,
                     error TEXT,
                     deliverables_json TEXT NOT NULL DEFAULT '[]',
+                    input_source TEXT,
+                    delivery_session TEXT,
                     UNIQUE(task_id, turn_no)
                 );
             """)
             with self.db:
-                if "resume_session" not in {row["name"] for row in self.db.execute("PRAGMA table_info(task_turns)")}:
-                    self.db.execute("ALTER TABLE task_turns ADD COLUMN resume_session TEXT")
+                columns = {row["name"] for row in self.db.execute("PRAGMA table_info(task_turns)")}
+                for column in ("resume_session", "input_source", "delivery_session"):
+                    if column not in columns:
+                        self.db.execute(f"ALTER TABLE task_turns ADD COLUMN {column} TEXT")
+                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS turn_source ON task_turns(input_source)")
+                self.db.execute("CREATE TABLE IF NOT EXISTS task_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 self.db.execute("""
                     UPDATE task_turns SET state='interrupted' WHERE state IN ('queued', 'running')
                 """)
@@ -83,6 +89,19 @@ class TaskStore:
             self.db.close()
             self.db = None
         self._lock.close()
+
+    def bind_weixin(self, owner_key):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO task_settings VALUES ('weixin_owner', ?)", (owner_key,))
+            row = self.db.execute("SELECT value FROM task_settings WHERE key='weixin_owner'").fetchone()
+            if row["value"] != owner_key:
+                raise TaskStorageError("TASK_WEIXIN_OWNER_MISMATCH")
+
+    def settled_input(self, source_key):
+        return self.db.execute(
+            "SELECT * FROM task_turns WHERE input_source=? AND delivery_session IS NOT NULL",
+            (source_key,),
+        ).fetchone()
 
     def summaries(self):
         return self.db.execute("""
@@ -118,13 +137,13 @@ class TaskStore:
             FROM task_turns WHERE task_id=? ORDER BY turn_no DESC LIMIT 1
         """, (task_id,)).fetchone()
 
-    def requeue(self, task_id, turn_id, *, run_id=None):
+    def requeue(self, task_id, turn_id, *, run_id=None, source_key=None):
         with self.db:
             changed = self.db.execute("""
-                UPDATE task_turns SET state='queued'
+                UPDATE task_turns SET state='queued', input_source=?, delivery_session=NULL
                 WHERE task_id=? AND turn_id=? AND state='interrupted' AND (was_running=0 OR (run_id=? AND resume_session IS NOT NULL))
                   AND turn_no=(SELECT MAX(turn_no) FROM task_turns WHERE task_id=?)
-            """, (task_id, turn_id, run_id, task_id))
+            """, (source_key, task_id, turn_id, run_id, task_id))
             if changed.rowcount != 1:
                 raise ValueError("TASK_NOT_WAITING")
 
@@ -151,7 +170,7 @@ class TaskStore:
             ), 0) ORDER BY turn_no
         """, (task_id, task_id))
 
-    def enqueue(self, task_id, title, session, turn_id, text, received_at, turn_no):
+    def enqueue(self, task_id, title, session, turn_id, text, received_at, turn_no, *, source_key=None):
         with self.db:
             if turn_no == 1:
                 self.db.execute(
@@ -159,9 +178,9 @@ class TaskStore:
                     (task_id, title, session.model_dump_json()),
                 )
             self.db.execute("""
-                INSERT INTO task_turns(turn_id, task_id, turn_no, text, received_at, state)
-                VALUES (?, ?, ?, ?, ?, 'queued')
-            """, (turn_id, task_id, turn_no, text, received_at.isoformat()))
+                INSERT INTO task_turns(turn_id, task_id, turn_no, text, received_at, state, input_source)
+                VALUES (?, ?, ?, ?, ?, 'queued', ?)
+            """, (turn_id, task_id, turn_no, text, received_at.isoformat(), source_key))
 
     def start(self, turn_id):
         with self.db:
@@ -171,17 +190,18 @@ class TaskStore:
 
     def settle(self, task_id, turn_id, session, state, *, trace_id=None, run_id=None,
                error=None, deliverables=()):
+        serialized = session.model_dump_json()
         with self.db:
-            self.db.execute("UPDATE tasks SET session=? WHERE task_id=?",
-                            (session.model_dump_json(), task_id))
+            self.db.execute("UPDATE tasks SET session=? WHERE task_id=?", (serialized, task_id))
             self.db.execute("""
                 UPDATE task_turns SET state=?,
                     request_id=CASE WHEN ?='interrupted' THEN request_id ELSE ? END,
                     resume_session=CASE WHEN ?='interrupted' THEN resume_session END,
                     trace_id=COALESCE(?, trace_id), run_id=COALESCE(?, run_id), error=?,
+                    delivery_session=CASE WHEN input_source IS NOT NULL AND ?!='interrupted' THEN ? END,
                     deliverables_json=? WHERE turn_id=?
             """, (state, state, session.request_id, state, trace_id, run_id, error,
-                  json.dumps(deliverables, ensure_ascii=False), turn_id))
+                  state, serialized, json.dumps(deliverables, ensure_ascii=False), turn_id))
 
     def cancel_waiting(self, task_id, session):
         with self.db:
@@ -196,6 +216,17 @@ class TaskStore:
     def finish(self, task_id):
         with self.db:
             self.db.execute("UPDATE tasks SET closed=1 WHERE task_id=?", (task_id,))
+
+    def read_snapshot(self, task_id, turn_id, entry):
+        relative = Path(entry["relative_path"])
+        if (relative.is_absolute() or len(relative.parts) != 4
+                or relative.parts[:2] != (task_id, turn_id) or ".." in relative.parts
+                or relative.name != entry["name"]):
+            raise OSError("invalid delivery path")
+        content = _read_delivery(self.files, relative)
+        if len(content) > MAX_FILE_BYTES:
+            raise OSError("delivery exceeds read limit")
+        return content
 
     def recover_deliveries(self, task_id, run_id, paths):
         """Stage missing delivered files for local tools, leaving saved snapshots intact."""

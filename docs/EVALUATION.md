@@ -1,5 +1,7 @@
 # Karen 评测与修复协议 v1
 
+- [P0 任务回归集与端到端验收](P0_REPLAY.md)
+
 本轮评测对象是 Karen 当前产品流程：输入路由、澄清、GoalSpec、记忆写入与召回，以及 DynamicAgentGraph 的实际规划与执行。采用真实 DeepSeek、Ollama BGE-M3，不以模拟模型结果冒充模型评测。
 
 ## 冻结标准

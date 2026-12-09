@@ -10,6 +10,8 @@ from ..message import messages
 from .addressing import task_reference_ids
 from .storage import TaskStorageError
 
+MAX_UNASSIGNED_WAITING_TASKS = 8
+
 
 class TaskInteraction:
     def __init__(self, manager, session, *, allow_reminders=False):
@@ -27,8 +29,11 @@ class TaskInteraction:
         self.submitted_task_id = None
         received_at = received_at or datetime.now(UTC)
         routing = None
-        if (text.strip() and not text.lstrip().startswith("/") and self.pending is None
-                and self.focus is not None and not self.explicit_focus and not task_reference_ids(text)):
+        unaddressed = (
+            text.strip() and not text.lstrip().startswith("/")
+            and self.pending is None and not task_reference_ids(text)
+        )
+        if unaddressed and self.focus is not None and not self.explicit_focus:
             task = self.manager.tasks[self.focus]
             competing_reply = task.state == "waiting" and any(
                 other.task_id != task.task_id and other.state == "waiting" and not other.closed
@@ -54,6 +59,39 @@ class TaskInteraction:
                     return messages.TASK_ROUTING_FAILED
                 if routing.task_relation == "new":
                     return self.accept("/new " + text, received_at=received_at, source=source, routing=routing)
+        if unaddressed and self.focus is None:
+            waiting = [
+                task for task in self.manager.tasks.values()
+                if task.state == "waiting" and not task.closed
+            ]
+            if 0 < len(waiting) <= MAX_UNASSIGNED_WAITING_TASKS:
+                try:
+                    summaries = [
+                        {"title": task.title, "questions": self.manager.session_for(task).questions}
+                        for task in waiting
+                    ]
+                    if all(task["questions"] for task in summaries):
+                        classified = await self.manager.agent.intent.classify(
+                            self.session, text, waiting_tasks=summaries,
+                        )
+                        if (
+                            self.pending is None and self.focus is None
+                            and classified.task_relation == "new"
+                        ):
+                            self.pending = (text.strip(), received_at, source)
+                            response = self.accept("/new", routing=classified)
+                            if self.pending is not None:
+                                return response + "\n" + messages.TASK_SELECT_OWNER
+                            return response
+                except (ModelCallError, TaskStorageError, ValueError, TimeoutError):
+                    # The conservative path retains the input for explicit addressing.
+                    pass
+            if waiting:
+                if self.pending is not None:
+                    return messages.TASK_SELECT_PENDING
+                # Keep this input ownerless even if focus changed during classification.
+                self.pending = (text.strip(), received_at, source)
+                return messages.TASK_SELECT_OWNER
         return self.accept(text, received_at=received_at, source=source, routing=routing)
 
     def accept(self, text, *, received_at=None, source=None, routing=None):

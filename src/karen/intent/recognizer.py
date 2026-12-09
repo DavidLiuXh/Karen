@@ -747,7 +747,8 @@ class IntentRecognizer:
         return result
 
     async def classify(
-        self, session: IntentSession, user_input: str, *, memory_context: dict | None = None
+        self, session: IntentSession, user_input: str, *, memory_context: dict | None = None,
+        waiting_tasks: list[dict] | None = None,
     ) -> InputRouting:
         message = Message(role="user", content=user_input)
         pending = bool(session.messages or session.questions)
@@ -757,7 +758,10 @@ class IntentRecognizer:
                 system_instruction=ROUTING_INSTRUCTION + (
                     prompt_text.CAPABILITY_ROUTING_INSTRUCTION if self.capabilities is not None else ""
                 ),
-                task_instruction=prompt_text.ROUTING_TASK_INSTRUCTION,
+                task_instruction=(
+                    prompt_text.ROUTING_TASK_INSTRUCTION
+                    + (prompt_text.UNASSIGNED_INPUT_ROUTING_INSTRUCTION if waiting_tasks else "")
+                ),
                 input_data={
                     "text": message.content,
                     **({"capability_inventory_available": True} if self.capabilities is not None else {}),
@@ -767,14 +771,23 @@ class IntentRecognizer:
                         "clarification_items": [item.model_dump(mode="json")
                                                 for item in session.clarification_items],
                     }
-                    if pending
+                    if pending and not waiting_tasks
                     else None,
+                    **({"waiting_tasks": [
+                        {"title": task["title"], "questions": [
+                            question if len(question) <= 512 else question[:512] + "… [truncated]"
+                            for question in task["questions"]
+                        ]}
+                        for task in waiting_tasks
+                    ]} if waiting_tasks else {}),
                     **({"memory": memory_context} if memory_context is not None else {}),
                 },
                 output_schema=InputRouting.model_json_schema(),
             )
             routing = await self._validated(request, InputRouting)
-            routing.check_session(session)
+            # Without a selected task, continue retains the input for explicit assignment.
+            if not waiting_tasks or routing.task_relation == "new":
+                routing.check_session(session)
             self.observer.emit("decision", data={"routing": routing})
             return routing
 

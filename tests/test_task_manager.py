@@ -136,7 +136,7 @@ async def test_explicit_task_number_bypasses_unassigned_input_buffer(entry_state
         await manager.drain()
         ui = TaskInteraction(manager, session)
         if entry_state == "pending":
-            assert await ui.accept_input("明天") == messages.TASK_SELECT_OWNER
+            assert ui.accept("明天") == messages.TASK_SELECT_OWNER
         if entry_state != "unfocused":
             ui.focus = waiting.task_id
         pending = ui.pending
@@ -585,6 +585,114 @@ async def test_cancelled_round_can_continue_with_fresh_token_and_saved_failure()
     assert task.state == "completed" and not task.token.cancelled
     assert len(task.turns) == 2 and task.turns[0].event.state == "cancelled"
     await manager.close()
+
+
+@pytest.mark.parametrize("waiting_count", [1, 2])
+async def test_independent_input_starts_new_task_while_clarifications_wait(waiting_count):
+    class Router(NewTaskRouter):
+        calls = []
+
+        async def classify(self, session, text, *, waiting_tasks=None):
+            self.calls.append((session, waiting_tasks))
+            return await super().classify(session, text)
+
+    agent = Agent()
+    agent.intent = Router()
+    manager = TaskManager(agent)
+    session = IntentSession()
+    try:
+        waiting = [manager.submit("clarify", session) for _ in range(waiting_count)]
+        await manager.drain()
+        ui = TaskInteraction(manager, session)
+        request = "请比较两份独立的季度报告，说明收入变化的原因。"
+        result = await ui.accept_input(request)
+        assert len(manager.tasks) == waiting_count + 1, result
+        assert ui.pending is None
+        assert len(agent.intent.calls) == 1
+        routed_session, summaries = agent.intent.calls[0]
+        assert not routed_session.messages and len(summaries) == waiting_count
+        new = manager.tasks[ui.focus]
+        assert new.current_input == request
+        assert new.session.request_id not in {task.session.request_id for task in waiting}
+        assert all(task.state == "waiting" and len(task.turns) == 1 for task in waiting)
+    finally:
+        manager.agent.release.set()
+        await manager.close()
+
+
+@pytest.mark.parametrize("routing_error", [False, True])
+async def test_unfocused_clarification_input_remains_buffered(routing_error):
+    from dynamic_graph.models.client import ModelCallError
+
+    from karen.intent import InputRouting
+
+    class Router:
+        calls = 0
+
+        async def classify(self, session, text, *, waiting_tasks=None):
+            self.calls += 1
+            if routing_error:
+                raise ModelCallError("MODEL_UNAVAILABLE", "offline", retryable=True)
+            return InputRouting(input_types=["information"], handling="respond",
+                                task_relation="continue", reason="Possible clarification")
+
+    agent = Agent()
+    agent.intent = Router()
+    manager = TaskManager(agent)
+    try:
+        waiting = manager.submit("clarify", IntentSession())
+        await manager.drain()
+        ui = TaskInteraction(manager, IntentSession())
+        result = await ui.accept_input("明天")
+        assert result == messages.TASK_SELECT_OWNER
+        assert ui.pending[0] == "明天" and len(manager.tasks) == 1
+        assert agent.intent.calls == 1
+        assert await ui.accept_input("星期一") == messages.TASK_SELECT_PENDING
+        assert agent.intent.calls == 1
+        await ui.accept_input(f"/use {waiting.task_id}")
+        agent.release.set()
+        await manager.drain()
+        assert agent.inputs[-1][1] == "明天" and ui.pending is None
+    finally:
+        agent.release.set()
+        await manager.close()
+
+
+async def test_auto_new_keeps_pending_input_if_admission_fails(monkeypatch):
+    from datetime import UTC, datetime
+
+    class Router(NewTaskRouter):
+        async def classify(self, session, text, *, waiting_tasks=None):
+            return await super().classify(session, text)
+
+    agent = Agent()
+    agent.intent = Router()
+    session = IntentSession()
+    manager = TaskManager(agent)
+    try:
+        waiting = manager.submit("clarify", session)
+        await manager.drain()
+        ui = TaskInteraction(manager, session)
+        timestamp = datetime(2026, 12, 1, tzinfo=UTC)
+        source = {"message_id": "synthetic"}
+        text = "请整理公开资料目录。"
+
+        def reject(*args, **kwargs):
+            raise ValueError("TASK_QUEUE_FULL")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "submit", reject)
+            result = await ui.accept_input(text, received_at=timestamp, source=source)
+        assert "TASK_QUEUE_FULL" in result and messages.TASK_SELECT_OWNER in result
+        assert ui.pending == (text, timestamp, source)
+        agent.release.set()
+        await ui.accept_input("/new")
+        await manager.drain()
+        assert ui.pending is None and waiting.state == "waiting"
+        assert agent.inputs[-1][1] == text
+    finally:
+        agent.release.set()
+        await manager.close()
 
 
 async def test_implicit_focus_does_not_claim_reply_when_two_tasks_wait():

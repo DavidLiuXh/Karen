@@ -32,6 +32,25 @@ def routing(handling="assess", *, types=None, relation="new"):
     }
 
 
+@pytest.mark.parametrize("relation", ["new", "continue"])
+async def test_unassigned_routing_uses_waiting_summaries_not_task_history(relation):
+    from dynamic_graph import FakeModelClient as RawModel
+
+    model = RawModel([
+        routing(types=["task_request" if relation == "new" else "task_control"], relation=relation),
+    ])
+    result = await IntentRecognizer(model).classify(
+        IntentSession(), "incoming", waiting_tasks=[{"title": "Report", "questions": ("Which format?",)}],
+    )
+
+    assert result.task_relation == relation
+    assert len(model.requests) == 1
+    request = model.requests[0]
+    assert request.input_data["pending_task"] is None
+    assert request.input_data["waiting_tasks"] == [{"title": "Report", "questions": ["Which format?"]}]
+    assert "不要选择任务" in request.task_instruction
+
+
 async def test_pure_reminder_keeps_raw_history_without_extracting_memory(tmp_path):
     from types import SimpleNamespace
 

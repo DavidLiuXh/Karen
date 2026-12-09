@@ -86,6 +86,70 @@ async def test_restart_preserves_clarification_and_closed_tasks(tmp_path):
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("text", "relation"),
+    [("请整理昨天的公开新闻", "new"), ("Markdown", "continue")],
+)
+async def test_restarted_console_routes_first_input_with_waiting_task(tmp_path, text, relation):
+    from karen.intent import InputRouting
+    from karen.task.console import run_console
+
+    class Router:
+        async def classify(self, session, user_input, *, waiting_tasks):
+            assert not session.messages and not session.questions
+            assert user_input == text
+            assert len(waiting_tasks) == 1
+            assert waiting_tasks[0]["questions"] == ("Which format?",)
+            return InputRouting(
+                input_types=["task_request" if relation == "new" else "task_control"],
+                handling="assess", task_relation=relation, reason="synthetic routing decision",
+            )
+
+    agent = Agent()
+    agent.intent = Router()
+    agent.record_response = lambda *args, **kwargs: ()
+    template = IntentSession()
+    store = TaskStore(tmp_path)
+    try:
+        first = TaskManager(agent, store=store)
+        old_id = first.submit("clarify", template).task_id
+        await first.drain()
+        assert first.tasks[old_id].state == "waiting"
+        await first.close()
+    finally:
+        store.close()
+
+    store = TaskStore(tmp_path)
+    try:
+        second = TaskManager(agent, store=store)
+        assert second.tasks[old_id].session is None
+        console_inputs = iter([text])
+        displayed = []
+
+        async def read_input():
+            line = next(console_inputs, None)
+            if line is None:
+                raise EOFError
+            return line
+
+        assert await run_console(second, template, read_input=read_input,
+                                 display=lambda line: displayed.append(line)) == 0
+        assert second.tasks[old_id].state == "waiting"
+        if relation == "new":
+            assert not any(messages.TASK_SELECT_OWNER in line for line in displayed)
+            assert len(second.tasks) == 2
+            new_task = next(task for task_id, task in second.tasks.items() if task_id != old_id)
+            assert new_task.state == "completed"
+            fresh_session, submitted_text = agent.calls[-1]
+            assert submitted_text == text and not fresh_session.questions
+        else:
+            assert any(messages.TASK_SELECT_OWNER in line for line in displayed)
+            assert len(second.tasks) == 1
+            assert [sent for _, sent in agent.calls] == ["clarify"]
+    finally:
+        store.close()
+
+
 async def test_flow_extraction_distinguishes_restored_execution_and_new_delivery(tmp_path):
     store = TaskStore(tmp_path)
     agent = Agent()

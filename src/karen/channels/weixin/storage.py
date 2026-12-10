@@ -163,7 +163,8 @@ class WeixinStore:
 
     def _recent_context_message(self):
         return self.db.execute(
-            "SELECT message FROM inbox WHERE message_id NOT LIKE 'schedule:%' ORDER BY id DESC LIMIT 1"
+            "SELECT message FROM inbox WHERE message_id NOT LIKE 'schedule:%' "
+            "AND message_id NOT LIKE 'direct:%' ORDER BY id DESC LIMIT 1"
         ).fetchone()
 
     def has_reminder_context(self):
@@ -171,16 +172,29 @@ class WeixinStore:
 
     def scheduled_input(self, schedule_id, name, *, text=None):
         """Give each scheduled delivery its own durable inbox/outbox owner."""
+        row = self._queue_synthetic_input(
+            "schedule:" + uuid4().hex, {"schedule_id": schedule_id, "schedule_name": name}, text,
+        )
+        if row is None:
+            raise ValueError("SCHEDULE_WEIXIN_CONTEXT_MISSING")
+        return row
+
+    def queue_direct_message(self, turn_id, text):
+        return self._queue_synthetic_input(f"direct:{turn_id}", {}, text) is not None
+
+    def _queue_synthetic_input(self, message_id, metadata, text):
+        existing = self.db.execute("SELECT * FROM inbox WHERE message_id=?", (message_id,)).fetchone()
+        if existing is not None:
+            return existing
         latest = self._recent_context_message()
         if latest is None:
-            raise ValueError("SCHEDULE_WEIXIN_CONTEXT_MISSING")
+            return None
         message = json.loads(latest["message"])
-        source = {"context_token": message["context_token"],
-                  "schedule_id": schedule_id, "schedule_name": name}
+        source = {"context_token": message["context_token"], **metadata}
         with self.db:
             result = self.db.execute(
                 "INSERT INTO inbox(message_id, message, received_at, status) VALUES (?, ?, ?, ?)",
-                ("schedule:" + uuid4().hex, json.dumps(source, ensure_ascii=False),
+                (message_id, json.dumps(source, ensure_ascii=False),
                  datetime.now(UTC).isoformat(), "running" if text is None else "done"),
             )
             if text is not None:

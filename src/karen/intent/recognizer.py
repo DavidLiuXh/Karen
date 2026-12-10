@@ -116,6 +116,7 @@ class InputRouting(IntentContract):
     reason: Text = Field(max_length=1000)
     capability_question: bool = False
     schedule_reminder: bool = False
+    weixin_message: str | None = Field(default=None, min_length=1, max_length=2000)
 
     @model_validator(mode="after")
     def valid_routing(self):
@@ -134,6 +135,11 @@ class InputRouting(IntentContract):
             raise ValueError("A reminder must be a reminder-only task request")
         if "task_request" in self.input_types and self.handling != "assess":
             raise ValueError("task requests must be assessed before execution")
+        if self.weixin_message is not None and (
+            self.handling != "assess" or self.schedule_reminder
+            or set(self.input_types) - {"task_request", "task_control"}
+        ):
+            raise ValueError("Weixin delivery requires a standalone immediate send request")
         return self
 
     def check_session(self, session: IntentSession) -> None:
@@ -399,9 +405,11 @@ class IntentState(TypedDict):
 
 
 class IntentRecognizer:
-    def __init__(self, model: ModelClient, *, observer: Observer | None = None, capabilities=None):
+    def __init__(self, model: ModelClient, *, observer: Observer | None = None, capabilities=None,
+                 bound_weixin_delivery=False):
         self.model = model
         self.capabilities = capabilities
+        self.bound_weixin_delivery = bound_weixin_delivery
         self.observer = observer or Observer()
         graph = StateGraph(IntentState)
         graph.add_node(
@@ -757,6 +765,8 @@ class IntentRecognizer:
                 role="intent_router",
                 system_instruction=ROUTING_INSTRUCTION + (
                     prompt_text.CAPABILITY_ROUTING_INSTRUCTION if self.capabilities is not None else ""
+                ) + (
+                    prompt_text.BOUND_WEIXIN_ROUTING_INSTRUCTION if self.bound_weixin_delivery else ""
                 ),
                 task_instruction=(
                     prompt_text.ROUTING_TASK_INSTRUCTION
@@ -764,6 +774,7 @@ class IntentRecognizer:
                 ),
                 input_data={
                     "text": message.content,
+                    **({"bound_weixin_delivery": True} if self.bound_weixin_delivery else {}),
                     **({"capability_inventory_available": True} if self.capabilities is not None else {}),
                     "pending_task": {
                         "messages": [m.model_dump(mode="json") for m in session.messages],

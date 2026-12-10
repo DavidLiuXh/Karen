@@ -17,6 +17,7 @@ from .context.contracts import History, MemoryError, recall_decision_context
 from .context.retrieval import fit_history_messages
 from .context.todos import TODO_CAPTURE
 from .intent import IntentRecognizer, IntentSession
+from .message import messages
 from .observability import Observer
 from .observability.viewer import TraceStore
 from .task.addressing import task_reference_ids
@@ -62,6 +63,7 @@ class Karen:
         self.recover_deliveries = recover_deliveries
         self.link_run = link_run
         self.schedule_reminder = None
+        self.send_bound_weixin = None
 
     @asynccontextmanager
     async def _foreground(self):
@@ -252,10 +254,21 @@ class Karen:
                                 ),
                             },
                         )
-                        if (
+                        reminder = (
                             allow_reminder and routing.schedule_reminder
                             and self.schedule_reminder is not None
-                        ):
+                        )
+                        weixin_message = (
+                            routing.weixin_message.strip()
+                            if routing.weixin_message and getattr(self.intent, "bound_weixin_delivery", False)
+                            else ""
+                        )
+                        direct_weixin = bool(weixin_message) and (
+                            weixin_message in user_input or any(
+                                m.role == "user" and weixin_message in m.content for m in session.messages
+                            )
+                        )
+                        if reminder or direct_weixin:
                             if continue_task and session.messages:
                                 self.finish_memory_request(session)
                                 session = session.model_copy(update={"request_id": uuid4().hex})
@@ -264,9 +277,18 @@ class Karen:
                                 session, "user_message", {"content": user_input}, warnings,
                                 occurred_at=received_at, raw_only=True,
                             )
-                            reply = await self.schedule_reminder(
-                                user_input, received_at, request_id=session.request_id,
-                            )
+                            if direct_weixin:
+                                if self.send_bound_weixin is None:
+                                    reply = messages.WEIXIN_DIRECT_DISABLED
+                                elif self.send_bound_weixin(turn_id or session.request_id, weixin_message):
+                                    reply = messages.WEIXIN_DIRECT_QUEUED
+                                else:
+                                    reply = messages.WEIXIN_DIRECT_NO_CONTEXT
+                                session = session.model_copy(update={"clarification_items": ()})
+                            else:
+                                reply = await self.schedule_reminder(
+                                    user_input, received_at, request_id=session.request_id,
+                                )
                             session = session.model_copy(update={
                                 "reply": reply, "messages": (
                                     *session.messages, Message(role="user", content=user_input),

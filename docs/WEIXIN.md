@@ -63,6 +63,8 @@ private conversation, with independent receive, execution and delivery loops.
 Relative dates are anchored to the inbound message's server timestamp (local receipt
 time when absent), so time spent queued across midnight does not change “tomorrow”.
 
+After starting `karen --cli --wechat` and sending Karen a message from your bound private chat, you can ask the CLI to send literal text to that chat, for example “Send hello using the current WeChat channel.” The terminal confirmation means the message has been queued. This entry point is for immediate text messages.
+
 ## Files and long tasks
 
 Send an attachment using Weixin's **file** message type, followed by your request,

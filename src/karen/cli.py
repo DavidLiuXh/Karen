@@ -427,7 +427,10 @@ async def converse(
 
             def create_agent(channel_engine, store=None):
                 return Karen(
-                    intent=IntentRecognizer(model, observer=observer, capabilities=channel_engine.list_capabilities),
+                    intent=IntentRecognizer(
+                        model, observer=observer, capabilities=channel_engine.list_capabilities,
+                        bound_weixin_delivery=channel_engine is engine,
+                    ),
                     engine=channel_engine,
                     memory=memory,
                     observer=observer,
@@ -478,6 +481,8 @@ async def converse(
             session = session.model_copy(update={"user_context": {
                 **session.user_context, "cli_file_deliveries": True,
             }})
+            if channel is not None:
+                manager.agent.send_bound_weixin = channel.store.queue_direct_message
             todos = TodoConsole(memory.storage, manager, session) if proactive_todos else None
             discovery = None
             if proactive_discovery:

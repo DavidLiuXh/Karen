@@ -17,6 +17,7 @@ from dynamic_graph import (
     EngineConfig,
     FakeModelClient,
     ModelBindings,
+    ModelResponse,
 )
 from dynamic_graph.contracts import CallContext
 from dynamic_graph.models.client import ModelCallError
@@ -717,3 +718,39 @@ async def test_completed_followup_keeps_clarification_task_and_message_delivery_
                 kwargs["context_token"] == f"context-{identifier}" and successor.task_id in str(item)
                 for _, item, kwargs in value.client.sent
             )
+
+
+async def test_current_weixin_followup_queues_literal_text_without_asking_again(store, credentials):
+    from karen.intent.recognizer import ClarificationItem, Message
+
+    class Router:
+        async def generate(self, request):
+            assert request.role == "intent_router"
+            assert request.input_data["bound_weixin_delivery"] is True
+            return ModelResponse({
+                "input_types": ["task_control"], "handling": "assess", "task_relation": "continue",
+                "reason": "Use the existing bound private chat.", "weixin_message": "hello",
+            })
+
+    agent = Karen(intent=IntentRecognizer(Router(), bound_weixin_delivery=True), engine=None)
+    agent.send_bound_weixin = store.queue_direct_message
+    session = IntentSession(clarification_items=(
+        ClarificationItem(question_id="q1", text="请指定微信会话", asked_after=1),
+    ), messages=(
+        Message(role="user", content="给我的微信发送一个hello"),
+        Message(role="assistant", content="请指定微信会话"),
+    ))
+    followup = "使用当前的微信通道发送"
+    missing = await agent.advance(session, followup, continue_task=True, turn_id="first")
+    assert "微信私聊" in missing.response and store.next_output() is None
+    store.accept({"msgs": [incoming(identifier=1)]}, credentials.owner_id)
+    sent = await agent.advance(session, followup, continue_task=True, turn_id="second")
+    assert "已加入" in sent.response and not sent.session.questions
+    assert sent.session.completed
+    await agent.advance(session, followup, continue_task=True, turn_id="second")
+    assert not sent.session.clarification_items
+    queued = store.next_output()
+    assert json.loads(queued["message"])["context_token"] == "context-1"
+    assert json.loads(queued["item"])["text_item"]["text"] == "hello"
+    store.sent(queued)
+    assert store.next_output() is None

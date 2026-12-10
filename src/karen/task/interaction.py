@@ -14,9 +14,10 @@ MAX_UNASSIGNED_WAITING_TASKS = 8
 
 
 class TaskInteraction:
-    def __init__(self, manager, session, *, allow_reminders=False):
+    def __init__(self, manager, session, *, allow_reminders=False, routing_agent=None):
         self.manager, self.session = manager, session
         self.allow_reminders = allow_reminders
+        self.routing_agent = routing_agent
         self.focus = None
         self.explicit_focus = False
         self.pending = None
@@ -51,7 +52,7 @@ class TaskInteraction:
                         *session.messages, Message(role="user", content=task.current_input),
                     )})
                 try:
-                    routing = await self.manager.agent.intent.classify(session, text)
+                    routing = await (self.routing_agent or self.manager.agent).intent.classify(session, text)
                 except (ModelCallError, ValueError, TimeoutError):
                     if self.pending is not None:
                         return messages.TASK_SELECT_PENDING
@@ -71,7 +72,7 @@ class TaskInteraction:
                         for task in waiting
                     ]
                     if all(task["questions"] for task in summaries):
-                        classified = await self.manager.agent.intent.classify(
+                        classified = await (self.routing_agent or self.manager.agent).intent.classify(
                             self.session, text, waiting_tasks=summaries,
                         )
                         if (

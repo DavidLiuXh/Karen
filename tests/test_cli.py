@@ -918,6 +918,87 @@ def test_task_concurrency_option_is_forwarded(monkeypatch):
     assert captured["max_concurrent_tasks"] == 4 and captured["wechat"] is True
 
 
+@pytest.mark.parametrize("channels", [[], ["--cli"], ["--wechat"], ["--cli", "--wechat"]])
+def test_shared_weixin_tasks_requires_explicit_combined_mode(monkeypatch, channels):
+    captured = {}
+
+    async def converse(**kwargs):
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "converse", converse)
+    monkeypatch.setattr(sys, "argv", ["karen", *channels, "--share-tasks-with-weixin"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    if len(channels) == 2:
+        assert exc.value.code == 0 and captured["share_tasks_with_weixin"]
+    else:
+        assert exc.value.code == 2 and not captured
+
+
+async def test_converse_opt_in_resumes_a_cli_task_through_weixin(monkeypatch, tmp_path):
+    from test_p0_cross_channel import QUESTION, REPLY, REPORT, REQUEST, SOURCE, ResearchAgent
+    from test_weixin_channel import Client, incoming
+
+    from karen.channels import weixin
+    from karen.channels.weixin.api import API_URL
+    from karen.channels.weixin.auth import Credentials
+
+    transport = Client()
+    credential = Credentials("fake", "test-account", "owner", API_URL)
+    model = FakeModelClient()
+    calls = []
+
+    class Agent(ResearchAgent):
+        async def advance(self, session, text, **kwargs):
+            calls.append((session, text, kwargs["task_id"]))
+            return await super().advance(session, text, **kwargs)
+
+    async def bind():
+        return credential
+
+    async def no_execution_tools(*args):
+        return None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TAVILY_API_KEY", "test")
+    monkeypatch.setattr(cli, "deepseek_client", lambda **kwargs: model)
+    monkeypatch.setattr(cli, "register_execution_tools", no_execution_tools)
+    monkeypatch.setattr(cli, "Karen", lambda **kwargs: Agent())
+    monkeypatch.setattr(cli, "bind_weixin", bind)
+    monkeypatch.setattr(weixin, "ILinkClient", lambda *args, **kwargs: transport)
+    inputs = iter([REQUEST])
+
+    async def first_input():
+        text = next(inputs, None)
+        if text is None:
+            raise EOFError
+        return text
+
+    monkeypatch.setattr(cli, "read_input", first_input)
+    assert await cli.converse(timezone="Asia/Shanghai") == 0
+    _, _, task_id = calls[0]
+
+    async def trigger_and_wait():
+        await transport.batches.put({"msgs": [incoming(f"/reply {task_id} {REPLY}")]})
+        async with asyncio.timeout(6):
+            while not any(REPORT in item.get("text_item", {}).get("text", "")
+                          for _, item, _ in transport.sent):
+                await asyncio.sleep(0.01)
+        return "/exit"
+
+    monkeypatch.setattr(cli, "read_input", trigger_and_wait)
+    assert await cli.converse(timezone="UTC", wechat=True, cli=True, share_tasks_with_weixin=True) == 0
+    session, text, resumed_id = calls[-1]
+    assert [x[1] for x in calls] == [REQUEST, REPLY]
+    assert resumed_id == task_id and text == REPLY
+    assert session.questions == (QUESTION,) and session.timezone == "Asia/Shanghai"
+    assert session.user_context["reply_channel"] == "weixin" and not session.user_context.get("cli_file_deliveries")
+    assert any(task_id in item["text_item"]["text"] and SOURCE in item["text_item"]["text"]
+               for _, item, _ in transport.sent if "text_item" in item)
+
+
 def test_task_concurrency_option_rejects_zero(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["karen", "--max-concurrent-tasks", "0"])
     with pytest.raises(SystemExit) as exit:

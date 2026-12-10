@@ -50,7 +50,7 @@ from .schedule import ScheduledTasks
 from .task import DEFAULT_MAX_CONCURRENT_TASKS, TaskManager
 from .task.console import run_console
 from .task.resources import ExecutionResources
-from .task.storage import TaskStore
+from .task.storage import TaskStorageError, TaskStore
 from .task.terminal_rendering import (
     READING_WIDTH,
     TERMINAL_THEME,
@@ -345,12 +345,15 @@ async def converse(
     max_concurrent_tasks: int = DEFAULT_MAX_CONCURRENT_TASKS,
     match_workflows: bool = False,
     proactive_todos: bool = False,
-    proactive_discovery: bool = False,
+    proactive_discovery: bool = False, share_tasks_with_weixin: bool = False,
 ) -> int:
     try:
         session = IntentSession(timezone=timezone) if timezone is not None else IntentSession()
     except (ValueError, ZoneInfoNotFoundError, OSError):
         print(messages.INVALID_TIMEZONE)
+        return 1
+    if share_tasks_with_weixin and not (wechat and cli):
+        print(messages.CLI_WEIXIN_SHARED_TASKS_FLAGS, file=sys.stderr)
         return 1
     credentials = await bind_weixin() if wechat else None
     backend = deepseek_client()
@@ -435,6 +438,10 @@ async def converse(
                     link_run=store.link_run if store is not None else None,
                 )
 
+            manager = (TaskManager(
+                create_agent(engine, task_store), max_concurrent=max_concurrent_tasks,
+                observer=observer, store=task_store,
+            ) if task_store is not None else None)
             channel = None
             if wechat:
                 import httpx
@@ -450,14 +457,18 @@ async def converse(
                 resources.callback(store.close)
                 weixin_engine.register_tool(resources_guard.file_tool(prepare_file_tool(store)))
                 http = await resources.enter_async_context(httpx.AsyncClient(trust_env=False))
-                channel = WeixinChannel(
-                    agent=create_agent(weixin_engine),
-                    client=ILinkClient(http, token=credentials.token,
-                                       base_url=credentials.base_url),
-                    store=store, credentials=credentials, initial_session=session, observer=observer,
-                    max_concurrent_tasks=max_concurrent_tasks,
-                    schedule_model=memory_model,
-                )
+                try:
+                    channel = WeixinChannel(
+                        agent=create_agent(weixin_engine, task_store if share_tasks_with_weixin else None),
+                        client=ILinkClient(http, token=credentials.token,
+                                           base_url=credentials.base_url),
+                        store=store, credentials=credentials, initial_session=session, observer=observer,
+                        max_concurrent_tasks=max_concurrent_tasks, schedule_model=memory_model,
+                        manager=manager if share_tasks_with_weixin else None,
+                    )
+                except TaskStorageError as exc:
+                    print(messages.WEIXIN_CHANNEL_FAILED.format(code=str(exc)), file=sys.stderr)
+                    return 1
                 print(messages.WEIXIN_STARTED, file=sys.stderr)
                 if not cli:
                     await channel.run()
@@ -467,10 +478,6 @@ async def converse(
             session = session.model_copy(update={"user_context": {
                 **session.user_context, "cli_file_deliveries": True,
             }})
-            manager = TaskManager(
-                create_agent(engine, task_store), max_concurrent=max_concurrent_tasks,
-                observer=observer, store=task_store,
-            )
             todos = TodoConsole(memory.storage, manager, session) if proactive_todos else None
             discovery = None
             if proactive_discovery:
@@ -570,6 +577,8 @@ def main() -> None:
     parser.add_argument("--cli", action="store_true", help=messages.CLI_TERMINAL_HELP)
     parser.add_argument("--wechat", action="store_true", help=messages.CLI_WECHAT_HELP)
     parser.add_argument("--wechat-login", action="store_true", help=messages.CLI_WECHAT_LOGIN_HELP)
+    parser.add_argument("--share-tasks-with-weixin", action="store_true",
+                        help=messages.CLI_WEIXIN_SHARED_TASKS_HELP)
     parser.add_argument(
         "--observe", nargs="?", const=DEFAULT_PORT, type=int, metavar="PORT",
         help=messages.CLI_OBSERVE_HELP.format(port=DEFAULT_PORT),
@@ -591,6 +600,8 @@ def main() -> None:
         parser.error(messages.TODO_CLI_ONLY)
     if args.proactive_discovery and (args.wechat_login or (args.wechat and not args.cli)):
         parser.error(messages.PROACTIVE_CLI_ONLY)
+    if args.share_tasks_with_weixin and not (args.cli and args.wechat):
+        parser.error(messages.CLI_WEIXIN_SHARED_TASKS_FLAGS)
     if args.wechat and args.json:
         parser.error(messages.CLI_INVALID_JSON_CHANNEL)
     try:
@@ -600,6 +611,8 @@ def main() -> None:
         options = {"wechat": True} if args.wechat else {}
         if args.cli:
             options["cli"] = True
+        if args.share_tasks_with_weixin:
+            options["share_tasks_with_weixin"] = True
         if args.match_workflows:
             options["match_workflows"] = True
         if args.proactive_todos:

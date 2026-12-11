@@ -113,3 +113,7 @@ CLI 与支持检查点的 DynamicAgentGraph 配合使用时，在业务节点启
 
 
 审批开发依赖对应的 [DynamicAgentGraph 提交](https://github.com/DavidLiuXh/DynamicAgentGraph/commit/716d91111dfc5e5631ba011648d8b0201db549cc)。在相邻的 DynamicAgentGraph 工作目录使用该提交或包含它的版本。
+
+普通知识问答和同话题追问走独立对话，不分配任务 ID，也不进入 `/tasks`。
+当用户转而要求资料核查、文件交付或外部操作，仍进入任务流程，可沿用必要的对话上下文。
+明确指定任务、正在回答任务澄清或使用 `/new` 时，保留原任务语义。

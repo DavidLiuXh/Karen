@@ -251,7 +251,7 @@ class TaskManager:
 
     def submit(self, text, session, *, task_id=None, received_at=None, source=None, routing=None,
                requeue_turn_id=None, resume_run_id=None, bound_workflow_id=None, new_task_id=None,
-               allow_reminder=False, approval_id=None):
+               allow_reminder=False, approval_id=None, seed_conversation=False):
         if self._closed:
             raise ValueError("TASK_MANAGER_CLOSED")
         if not text.strip():
@@ -268,7 +268,9 @@ class TaskManager:
                 task_id = uuid4().hex[:8]
             task = ManagedTask(
                 task_id,
-                session.new_request().model_copy(update={"bound_workflow_id": bound_workflow_id}),
+                (session.next_turn() if seed_conversation else session.new_request()).model_copy(
+                    update={"bound_workflow_id": bound_workflow_id},
+                ),
                 title=text.splitlines()[0][:80],
             )
         else:

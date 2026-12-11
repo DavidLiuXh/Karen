@@ -14,7 +14,7 @@ from .interaction import TaskInteraction
 async def run_console(
     manager, session, *, read_input, display, json_output=False, schedules=None,
     todos=None, discovery=None, on_task_accepted=None, on_task_finished=None, display_task=None,
-    on_focus_changed=None, display_reply=None,
+    on_focus_changed=None, display_reply=None, desktop_turn_notifications=False,
 ):
     interaction = TaskInteraction(manager, session, allow_reminders=schedules is not None)
     exit_code = 0
@@ -64,6 +64,8 @@ async def run_console(
                             schedule_id=schedule.schedule_id, name=schedule.name, text=output,
                         )
                     display(output)
+                if schedule is None:
+                    notify_turn(event.state, task_id=event.task_id)
                 turn = event.turn
                 if (event.state != "waiting_approval" and turn is not None
                         and (turn.response is not None or turn.result is not None)):
@@ -112,11 +114,24 @@ async def run_console(
             if result is False:
                 manager.observer.emit(failure_event, status="failed")
 
-        def desktop_notice(text, *, title, failure_event):
-            notice(text)
+        def queue_desktop(text, title, *, failure_event):
             pending = asyncio.create_task(send_desktop(text, title, failure_event))
             desktop_notifications.add(pending)
             pending.add_done_callback(desktop_notifications.discard)
+
+        def desktop_notice(text, *, title, failure_event):
+            notice(text)
+            queue_desktop(text, title, failure_event=failure_event)
+
+        def notify_turn(state, *, task_id=None):
+            if not desktop_turn_notifications or json_output:
+                return
+            text = messages.TURN_DESKTOP_OUTCOMES.get(state)
+            if text is None:
+                return
+            if task_id:
+                text = messages.TURN_DESKTOP_TASK.format(task_id=task_id, text=text)
+            queue_desktop(text, messages.CLI_REPLY_TITLE, failure_event="task.desktop_notification_failed")
 
         if schedules is not None:
             schedules.notification = lambda text: desktop_notice(
@@ -177,6 +192,7 @@ async def run_console(
             if response is None and text.split()[:1] == ["/todo"]:
                 response = await todos.handle(text) if todos is not None else messages.TODO_DISABLED
             if response is None:
+                pending_before = interaction.pending
                 response = await interaction.accept_input(
                     text, **({"source": TODO_USER_INPUT} if todos is not None else {}),
                 )
@@ -201,6 +217,10 @@ async def run_console(
                     on_task_accepted(interaction.submitted_task_id)
                 else:
                     notice(response)
+                if interaction.conversation_state is not None:
+                    notify_turn(interaction.conversation_state)
+                elif interaction.pending is not None and interaction.pending is not pending_before:
+                    notify_turn("waiting")
             else:
                 notice(response)
             # Fairness also matters for redirected input that returns without yielding.

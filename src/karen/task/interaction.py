@@ -25,11 +25,13 @@ class TaskInteraction:
         self.submitted_task_id = None
         self.conversation = session.new_request()
         self.conversation_turn = None
+        self.conversation_state = None
 
     async def _answer_conversation(self, agent, session, text, routing, received_at):
         try:
             turn = await agent.answer_conversation(session, text, routing=routing, received_at=received_at)
         except (ModelCallError, ValueError, TimeoutError):
+            self.conversation_state = "failed"
             return messages.CONVERSATION_ANSWER_FAILED
         answer = turn.response or "\n".join(turn.session.questions)
         self.conversation = turn.session.next_turn()
@@ -40,6 +42,7 @@ class TaskInteraction:
         # Bound the separate chat context; do not accumulate task state.
         self.conversation = self.conversation.model_copy(update={"messages": self.conversation.messages[-12:]})
         self.conversation_turn = turn
+        self.conversation_state = "completed" if turn.response is not None else "waiting"
         self.focus = None
         return answer
 
@@ -48,6 +51,7 @@ class TaskInteraction:
         self.submitted_source = None
         self.submitted_task_id = None
         self.conversation_turn = None
+        self.conversation_state = None
         received_at = received_at or datetime.now(UTC)
         agent = self.routing_agent or self.manager.agent
         chat_available = callable(getattr(agent, "answer_conversation", None))

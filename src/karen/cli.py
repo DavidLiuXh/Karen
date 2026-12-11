@@ -530,6 +530,7 @@ async def converse(
                         on_task_finished=progress.finish if progress is not None else None,
                         display=partial(display_response, use_glow=use_glow, notice=True),
                         display_reply=display_response,
+                        desktop_turn_notifications=show_progress,
                         display_task=display_task_response if interactive and not json_output and os.environ.get("TERM") != "dumb" else None,
                         on_focus_changed=partial(update_terminal_focus, progress, manager) if progress is not None else None,
                         json_output=json_output,

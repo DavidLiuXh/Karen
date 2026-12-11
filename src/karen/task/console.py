@@ -14,7 +14,7 @@ from .interaction import TaskInteraction
 async def run_console(
     manager, session, *, read_input, display, json_output=False, schedules=None,
     todos=None, discovery=None, on_task_accepted=None, on_task_finished=None, display_task=None,
-    on_focus_changed=None,
+    on_focus_changed=None, display_reply=None,
 ):
     interaction = TaskInteraction(manager, session, allow_reminders=schedules is not None)
     exit_code = 0
@@ -186,7 +186,18 @@ async def run_console(
                     response += "\n" + messages.PROACTIVE_USAGE
                 if on_focus_changed is not None:
                     on_focus_changed(interaction.focus)
-                if on_task_accepted is not None and interaction.submitted_task_id is not None:
+                turn = interaction.conversation_turn
+                if turn is not None:
+                    if json_output:
+                        display(json.dumps({"type": "reply", "answer": response}, ensure_ascii=False), json_output=True)
+                    else:
+                        (display_reply or display)(response)
+                    warnings = (*turn.memory_warnings, *manager.agent.record_response(
+                        turn.session, response, trace_id=turn.trace_id,
+                    ))
+                    for warning in dict.fromkeys(warnings):
+                        notice(messages.MEMORY_WRITE_FAILED.format(warning=warning))
+                elif on_task_accepted is not None and interaction.submitted_task_id is not None:
                     on_task_accepted(interaction.submitted_task_id)
                 else:
                     notice(response)

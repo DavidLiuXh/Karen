@@ -114,6 +114,7 @@ class InputRouting(IntentContract):
     handling: Literal["respond", "assess", "cancel"]
     task_relation: Literal["new", "continue"]
     reason: Text = Field(max_length=1000)
+    conversation_answer: bool = False
     capability_question: bool = False
     schedule_reminder: bool = False
     weixin_message: str | None = Field(default=None, min_length=1, max_length=2000)
@@ -128,6 +129,10 @@ class InputRouting(IntentContract):
             raise ValueError("cancel must refer to a pending task")
         if self.capability_question and (self.handling != "respond" or self.input_types != ["question"]):
             raise ValueError("Capability questions must be direct questions")
+        if self.conversation_answer and (
+            self.handling != "respond" or self.input_types != ["question"] or self.capability_question
+        ):
+            raise ValueError("Conversation answers must be ordinary standalone questions")
         if self.schedule_reminder and (
             "task_request" not in self.input_types or self.handling != "assess"
             or set(self.input_types) - {"task_request", "task_control"}
@@ -453,7 +458,7 @@ class IntentRecognizer:
     @staticmethod
     def _initial_route(state: IntentState):
         routing = state["session"].routing
-        if routing.capability_question and not state["session"].questions:
+        if (routing.capability_question or routing.conversation_answer) and not state["session"].questions:
             return "respond"
         if routing.task_relation == "continue" and routing.handling != "cancel":
             return "check_clarity"

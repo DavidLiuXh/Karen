@@ -21,6 +21,7 @@ TERMINAL_THEME = Theme({
     "markdown.h3": "bold cyan",
     "markdown.table.header": "bold cyan",
     "markdown.table.border": "dim",
+    "reply.body": "default not dim",
     "reply.conclusion": "bold cyan",
     "reply.evidence": "bold cyan",
     "reply.caution": "bold yellow",
@@ -92,7 +93,7 @@ def render_reply(console, text, *, task_id=None, title=None, state=None, deliver
         parts.append(Text(messages.CLI_TASK_REFERENCE.format(task_id=task_id), style="dim"))
     if schedule:
         parts.append(Text(schedule, style="dim"))
-    parts.extend([Rule(style="dim"), ReplyMarkdown(text)])
+    parts.extend([Rule(style="dim"), ReplyMarkdown(text, style="reply.body")])
     if deliveries:
         parts.extend([Text(""), Text(messages.CLI_DELIVERIES, style="bold cyan")])
         for item in deliveries:

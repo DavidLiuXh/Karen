@@ -222,10 +222,11 @@ class WeixinStore:
     def files_for(self, run_id):
         return self.db.execute("SELECT * FROM files WHERE run_id=? ORDER BY id", (run_id,)).fetchall()
 
-    def finish(self, row, session, text, *, files=(), trace_id=None, record=True):
+    def finish(self, row, session, text, *, files=(), trace_id=None, record=True, save_session=True):
         serialized = session.model_dump_json()
         with self.db:
-            self._set("session", serialized)
+            if save_session:
+                self._set("session", serialized)
             self.db.execute(
                 "UPDATE inbox SET status='done', response=?, session=?, trace_id=?, record_response=? WHERE id=?",
                 (text, serialized, trace_id, int(record and bool(text)), row["id"]),

@@ -165,6 +165,7 @@ MEMORY_READ_INCOMPLETE = "本轮记忆读取未能完成。"
 HISTORY_LINK_UNVERIFIED = "关联核验未完成，不能确定所指任务。"
 
 # Concurrent task interaction
+CONVERSATION_ANSWER_FAILED = "这次没能回答，请稍后再试。没有创建任务。"
 TASK_ROUTING_FAILED = "暂时无法判断这条消息属于哪个任务，已保留原文。用 /use ID 选中任务，或用 /new 建立新任务。"
 TASK_FINISHED = "[{task_id}] 任务已结束。"
 TASK_CLOSED_LABEL = "已结束"

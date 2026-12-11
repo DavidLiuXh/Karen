@@ -252,6 +252,12 @@ class WeixinChannel:
                     response = await self.interaction.accept_input(
                         text, received_at=datetime.fromisoformat(row["received_at"]), source=row,
                     )
+                    turn = self.interaction.conversation_turn
+                    if turn is not None:
+                        self.store.finish(
+                            row, turn.session, response, trace_id=turn.trace_id, save_session=False,
+                        )
+                        continue
                     if not self.shared_tasks and text.startswith(("/cancel ", "/finish ")):
                         cancelled = self.manager.tasks.get(text.partition(" ")[2])
                         if cancelled is not None:

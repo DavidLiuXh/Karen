@@ -267,7 +267,7 @@ Open the URL printed at startup, which defaults to `http://127.0.0.1:8765/`. The
 
 When running remotely, explicitly provide the user's timezone. Normal output shows the direct response or the execution result's `answer`. Public web sources and readable limitations also appear when they are absent from the answer. Internal audit fields remain in observability records. Inline enumerations such as `1) ...; 2) ...` are displayed as separate paragraphs. If a later step fails, the reply can report previously committed file writes and browser launch requests.
 
-Interactive terminals render replies and clarification questions as Markdown, including lists, tables, and highlighted code blocks, wrapped to the terminal width. Redirected output and pipes retain the original text; `--json` retains raw JSON. Rendering does not change stored replies or Weixin messages. Basic terminals (`TERM=dumb`) use plain text; images and HTML are not rendered.
+Interactive terminals render replies and clarification questions as Markdown, including lists, tables, and highlighted code blocks, wrapped to the terminal width. Redirected output and pipes retain the original text; `--json` retains raw JSON. Rendering does not change stored replies or Weixin messages. Basic terminals (`TERM=dumb`) use plain text; images and HTML are not rendered. Informational replies use the same full-contrast Markdown body as task results; only auxiliary notices are subdued.
 
 Interactive sessions reuse the task acceptance notice as the live progress line above the input prompt. New stages replace the previous status, and the line clears when no task is running.
 

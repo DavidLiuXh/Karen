@@ -166,6 +166,11 @@ class Karen:
         except OSError:
             return None
 
+    async def answer_conversation(self, session, text, *, routing, received_at):
+        if not routing.conversation_answer or session.questions or session.bound_workflow_id:
+            raise ValueError("NOT_A_CONVERSATION_QUESTION")
+        return await self.advance(session, text, routing=routing, received_at=received_at)
+
     async def advance(
         self,
         session: IntentSession,
@@ -421,7 +426,9 @@ class Karen:
                     "delivered_files": archived["goal"].get("delivered_files", [])[:32],
                     "execution_status": archived["goal"].get("execution_status"),
                 }
-        if self.memory is not None and not session.routing.capability_question and (
+        if self.memory is not None and not (
+            session.routing.capability_question or session.routing.conversation_answer
+        ) and (
             session.routing.handling == "assess" or "question" in session.routing.input_types
         ):
             recalled = await self.memory.recall(

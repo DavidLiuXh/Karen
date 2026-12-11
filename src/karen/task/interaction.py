@@ -23,12 +23,34 @@ class TaskInteraction:
         self.pending = None
         self.submitted_source = None
         self.submitted_task_id = None
+        self.conversation = session.new_request()
+        self.conversation_turn = None
+
+    async def _answer_conversation(self, agent, session, text, routing, received_at):
+        try:
+            turn = await agent.answer_conversation(session, text, routing=routing, received_at=received_at)
+        except (ModelCallError, ValueError, TimeoutError):
+            return messages.CONVERSATION_ANSWER_FAILED
+        answer = turn.response or "\n".join(turn.session.questions)
+        self.conversation = turn.session.next_turn()
+        if answer and (not self.conversation.messages or self.conversation.messages[-1].role != "assistant"):
+            self.conversation = self.conversation.model_copy(update={
+                "messages": (*self.conversation.messages, Message(role="assistant", content=answer)),
+            })
+        # Bound the separate chat context; do not accumulate task state.
+        self.conversation = self.conversation.model_copy(update={"messages": self.conversation.messages[-12:]})
+        self.conversation_turn = turn
+        self.focus = None
+        return answer
 
     async def accept_input(self, text, *, received_at=None, source=None):
         """Resolve ordinary follow-ups before admitting work to a task."""
         self.submitted_source = None
         self.submitted_task_id = None
+        self.conversation_turn = None
         received_at = received_at or datetime.now(UTC)
+        agent = self.routing_agent or self.manager.agent
+        chat_available = callable(getattr(agent, "answer_conversation", None))
         routing = None
         unaddressed = (
             text.strip() and not text.lstrip().startswith("/")
@@ -59,6 +81,8 @@ class TaskInteraction:
                     self.pending = (text.strip(), received_at, source)
                     return messages.TASK_ROUTING_FAILED
                 if routing.task_relation == "new":
+                    if chat_available and routing.conversation_answer:
+                        return await self._answer_conversation(agent, self.session.new_request(), text, routing, received_at)
                     return self.accept("/new " + text, received_at=received_at, source=source, routing=routing)
         if unaddressed and self.focus is None:
             waiting = [
@@ -79,6 +103,10 @@ class TaskInteraction:
                             self.pending is None and self.focus is None
                             and classified.task_relation == "new"
                         ):
+                            if chat_available and classified.conversation_answer:
+                                return await self._answer_conversation(
+                                    agent, self.session.new_request(), text, classified, received_at,
+                                )
                             self.pending = (text.strip(), received_at, source)
                             response = self.accept("/new", routing=classified)
                             if self.pending is not None:
@@ -93,9 +121,21 @@ class TaskInteraction:
                 # Keep this input ownerless even if focus changed during classification.
                 self.pending = (text.strip(), received_at, source)
                 return messages.TASK_SELECT_OWNER
+        if unaddressed and self.focus is None and chat_available:
+            try:
+                routing = await agent.intent.classify(self.conversation, text)
+            except (ModelCallError, ValueError, TimeoutError):
+                # Preserve the established task path and its raw-input failure handling.
+                routing = None
+            if routing is not None and routing.conversation_answer:
+                return await self._answer_conversation(agent, self.conversation, text, routing, received_at)
+            if routing is not None and routing.task_relation == "continue":
+                return self.accept(
+                    text, received_at=received_at, source=source, routing=routing, conversation=self.conversation,
+                )
         return self.accept(text, received_at=received_at, source=source, routing=routing)
 
-    def accept(self, text, *, received_at=None, source=None, routing=None):
+    def accept(self, text, *, received_at=None, source=None, routing=None, conversation=None):
         self.submitted_source = None
         self.submitted_task_id = None
         text = text.strip()
@@ -266,8 +306,10 @@ class TaskInteraction:
             return messages.TASK_APPROVAL_WAITING.format(task_id=target)
         try:
             task = self.manager.submit(
-                text, self.session, task_id=target, received_at=received_at, source=source,
+                text, conversation if conversation is not None else self.session,
+                task_id=target, received_at=received_at, source=source,
                 routing=routing, requeue_turn_id=requeue_turn_id, resume_run_id=resume_run_id,
+                **({"seed_conversation": True} if conversation is not None and target is None else {}),
                 **({"allow_reminder": True} if self.allow_reminders and target is None else {}),
             )
         except KeyError:

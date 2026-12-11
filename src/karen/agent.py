@@ -177,7 +177,7 @@ class Karen:
             (WRITER, VERSION), (VERIFY, VERSION),
         } <= {(cap.name, cap.version) for cap in self.engine.list_capabilities() if cap.kind == "tool"}
 
-    def _execution_policy(self, *, exact_save=False):
+    def _execution_policy(self, *, exact_save=False, workflow_tools=False):
         policy = all_capabilities_policy(self.engine)
         verify = f"{VERIFY}@{VERSION}"
         if exact_save:
@@ -188,7 +188,10 @@ class Karen:
             ]
         else:
             # Internal verifier contracts need not inflate the general planner prompt.
-            policy.allowed_tools = [tool for tool in policy.allowed_tools if tool != verify]
+            private_tools = {verify}
+            if not workflow_tools:
+                private_tools.update({"github.render_daily_trending@1.0.0", "file.verify_html@1.0.0"})
+            policy.allowed_tools = [tool for tool in policy.allowed_tools if tool not in private_tools]
         return policy
 
     async def advance(
@@ -393,7 +396,7 @@ class Karen:
                       occurred_at=session.reference_time_utc)
         if self.workflows is None:
             raise RunFailure("BOUND_WORKFLOW_UNAVAILABLE", "Workflow service is unavailable")
-        policy = policy or self._execution_policy()
+        policy = policy or self._execution_policy(workflow_tools=True)
         request = WorkflowRequest(
             text=text, request_id=session.request_id, conversation_id=session.conversation_id,
             received_at=session.reference_time_utc, timezone=session.timezone, policy=policy,
@@ -576,10 +579,15 @@ class Karen:
                     conversation_id=session.conversation_id,
                     received_at=session.reference_time_utc or received_at,
                     timezone=session.timezone,
-                    policy=policy or self._execution_policy(),
+                    policy=policy or self._execution_policy(workflow_tools=True),
                     capabilities=[f"{c.name}@{c.version}" for c in self.engine.list_capabilities()],
                     memory_context=recall_decision_context(memory_context) if memory_context is not None else {},
                     pending=session.workflow_pending,
+                    standalone=(
+                        bound_task_id is None and not session.messages and not task_ids
+                        and session.routing.task_relation == "new"
+                        and session.routing.input_types == ["task_request"]
+                    ),
                 )
             )
             if workflow.status == "needs_parameters":
@@ -712,7 +720,7 @@ class Karen:
         self, session, policy, cancellation_token, task_id, turn_id, trace_id, workflow=None, *, graph_spec=None,
     ):
         if policy is None:
-            policy = self._execution_policy(exact_save=graph_spec is not None)
+            policy = self._execution_policy(exact_save=graph_spec is not None, workflow_tools=workflow is not None)
         recovery = self._approval_options(task_id, turn_id)
         if self.link_run is not None and task_id and turn_id and callable(getattr(self.engine, "resume", None)):
             def link(run_id):
@@ -771,6 +779,8 @@ class Karen:
                                 conversation_id=session.conversation_id, request_id=session.request_id):
             with self.observer.span("execution"):
                 async with self.resources.run(self.engine.list_capabilities()):
+                    exact_save = bool(session.goal and session.goal.context.get("exact_reply_save") is True)
+                    self.observer.emit("execution.resuming_checkpoint", data={"run_id": run_id})
                     result = await resume(
                         run_id=run_id, policy=all_capabilities_policy(self.engine),
                         cancellation_token=cancellation_token,
@@ -785,7 +795,7 @@ class Karen:
                     )
                 turn = self._completed_turn(
                     session, result, None, [], trace_id, deliveries, None, matched_workflow=bool(workflow),
-                    allow_workflow_extract=not (session.goal and session.goal.context.get("exact_reply_save") is True),
+                    allow_workflow_extract=not exact_save,
                 )
                 self.finish_memory_request(session)
                 return turn

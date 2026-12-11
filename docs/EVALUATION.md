@@ -76,3 +76,9 @@ uv run --env-file .env --no-sync python -m karen.evaluation run \
   --manifest runs/evaluation/manifest-expansion-v1.json --split development \
   --output runs/evaluation/expansion-baseline-v1 --concurrency 3
 ```
+
+## Fast paths that preserve task ownership
+
+- `KAREN_TEXT_FAST_PATH=on` is the default for Karen entry points. An explicit rewrite of the immediately preceding direct reply can reuse the ordinary response path and its visible context. Mixed requests and those requiring evidence, delivery, or actions use the normal task path. `shadow` logs candidates without switching the route; `off` disables the new admission rule. Approval and interruption continue on the original checkpoint; a missing approval link cannot create a new run.
+- `KAREN_DAILY_TRENDING_FAST_PATH=on` is also the default. The complete request “生成今天的 GitHub Trending 中文日榜 HTML，保存到 /tmp 并用浏览器打开” can bind a single compatible, enabled daily template already present in local storage. A new installation without that template, an ambiguous or stale template, incompatible permissions or timezone, and requests for other formats, scopes, or destinations use the ordinary path. The fixed graph validates the saved HTML before browser launch and never overwrites a same-named file. It does not bypass permissions, approvals, or checkpoints. Set `off` to disable or `shadow` to log matches only.
+- In offline frozen replays, the rewrite went from five model calls to two. On the main-based branch, the daily report went from six calls on the general path, or five with legacy template matching and model-generated HTML, to three on the directly bound route. In a checkout where the legacy matcher already uses the fixed renderer, that comparison is four to three. Simulated network and browser responses establish handoff correctness, not a live token, latency, or rendering benchmark.

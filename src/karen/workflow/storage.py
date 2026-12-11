@@ -226,6 +226,15 @@ class Storage:
             raise ValueError("workflow_unavailable")
         return self._read_definition(row)
 
+    def load_enabled_named(self, name):
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT * FROM workflows WHERE name=? AND status='enabled' LIMIT 2", (name,)
+            ).fetchall()
+            if len(rows) != 1:
+                raise ValueError("workflow_missing_or_ambiguous")
+            return self._read_definition(rows[0])
+
     def _read_definition(self, row):
         path = self.root / row["path"]
         if not path.resolve().is_relative_to(self.root.resolve()) or any(

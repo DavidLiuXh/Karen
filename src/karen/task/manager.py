@@ -228,9 +228,14 @@ class TaskManager:
             if task.closed or task.state != "waiting_approval" or task.save_failed:
                 continue
             row = self.store.latest_turn(task.task_id)
-            if not row["approval_json"] or json.loads(row["approval_json"])["approval_id"] != approval_id:
+            if (row is None or not row["approval_json"]
+                    or json.loads(row["approval_json"])["approval_id"] != approval_id):
                 continue
             if approved:
+                # Approval may only resume its persisted graph, never readmit
+                # the text as a fresh task if the checkpoint link is missing.
+                if not row["run_id"]:
+                    return False
                 self.submit(
                     row["text"], self.session_for(task), task_id=task.task_id,
                     received_at=datetime.fromisoformat(row["received_at"]), source=source,

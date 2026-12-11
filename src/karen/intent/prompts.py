@@ -259,6 +259,14 @@ pending_task 名称沿用既有协议，内容是当前任务问答；上一轮�
 question 不一定直接回答，task_request 不一定可立即执行；assess 会进一步决定是否需要澄清。
 reason 简短说明判断依据，不输出推理过程。严格按 schema 返回。"""
 
+TEXT_REWRITE_ROUTING_INSTRUCTION = """
+另返回 conversation_rewrite；除非满足全部条件，否则 false。先照常输出原有路由，不要为这个字段改变它。
+仅当用户明确要求在当前对话中改写、缩写、润色、翻译或重新排版眼前上一条完整的助手正文，
+且只需转换现有文字、不会新增事实、审查事实、读取其他资料或进行操作，才标 true。
+这类请求的原有路由应为 continue、assess、input_types=["task_request"]。
+多重来源、含糊指代、过去其他任务的结果、不完整正文、待澄清的任务、生成文件、要求发布或发送一律 false。
+"""
+
 CAPABILITY_ROUTING_INSTRUCTION = """
 仅当 capability_inventory_available=true 且用户只问 Karen 在当前环境能否执行某操作，
 未要求执行、外部查证或设计方案时，设 capability_question=true、input_types=["question"]、handling=respond。

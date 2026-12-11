@@ -16,6 +16,7 @@ from dynamic_graph.graph.schemas import (
 )
 
 from . import prompts as prompt_text
+from .fixed_daily import use_daily_renderer
 
 
 def pointer(document, value):
@@ -294,7 +295,7 @@ def parameter_input_schema(proposal):
     }
 
 
-def instantiate(definition, request, parameters):
+def instantiate(definition, request, parameters, *, fixed_daily=False):
     parameters = copy.deepcopy(parameters)
     allowed = {p.name for p in definition.proposal.parameters}
     if set(parameters) - allowed:
@@ -315,6 +316,8 @@ def instantiate(definition, request, parameters):
         definition.goal_template, definition.graph_spec, definition.proposal, parameters
     )
     document = graph.document()
+    if fixed_daily:
+        use_daily_renderer(document, definition, request)
     for node in document["nodes"]:
         if node["kind"] != "llm":
             continue

@@ -449,7 +449,7 @@ class QueryAnalysis(Contract):
 class RankedCandidate(Contract):
     memory_id: str
     relevance: Literal["relevant", "uncertain", "irrelevant"]
-    reason: str = Field(description=prompt_text.RANKED_CANDIDATE_REASON_DESCRIPTION)
+    reason: str = Field(default="", description=prompt_text.RANKED_CANDIDATE_REASON_DESCRIPTION)
 
 
 class Ranking(Contract):

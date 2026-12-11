@@ -252,6 +252,9 @@ TURN_DESKTOP_OUTCOMES = {
 }
 TURN_DESKTOP_TASK = "[{task_id}] {text}"
 
+EXACT_REPLY_SAVE_OBJECTIVE = "逐字保存已确认的原答复"
+EXACT_REPLY_SAVED = "已原样保存，并核对文件内容与原答复一致。"
+
 # Native scheduled tasks
 SCHEDULE_UNAVAILABLE = "定时任务存储未打开，本次未接受操作。"
 SCHEDULE_EMPTY = "还没有定时任务。用 /schedule 每天中午12点生成GitHub趋势的精美HTML页面 新增；/schedule 后也可用自然语言修改、删除或立即执行。"

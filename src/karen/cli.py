@@ -51,6 +51,7 @@ from .task import DEFAULT_MAX_CONCURRENT_TASKS, TaskManager
 from .task.console import run_console
 from .task.resources import ExecutionResources
 from .task.storage import TaskStorageError, TaskStore
+from .task.exact_save import verify_exact_text_tool
 from .task.terminal_rendering import (
     READING_WIDTH,
     TERMINAL_THEME,
@@ -302,6 +303,7 @@ async def register_execution_tools(engine, resources, resources_guard):
     for tool_factory in (
         file_read_text_tool,
         file_read_text_range_tool,
+        verify_exact_text_tool,
         file_write_text_tool,
         file_edit_text_tool,
         file_create_directory_tool,

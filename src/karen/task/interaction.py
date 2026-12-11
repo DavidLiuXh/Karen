@@ -8,6 +8,7 @@ from dynamic_graph.models.client import ModelCallError
 from ..intent.recognizer import Message
 from ..message import messages
 from .addressing import task_reference_ids
+from .exact_save import ExactSave, exact_save
 from .storage import TaskStorageError
 
 MAX_UNASSIGNED_WAITING_TASKS = 8
@@ -24,6 +25,8 @@ class TaskInteraction:
         self.submitted_source = None
         self.submitted_task_id = None
         self.conversation = session.new_request()
+        self._direct_replies = []
+        self._latest_direct_reply = None
         self.conversation_turn = None
         self.conversation_state = None
 
@@ -42,6 +45,9 @@ class TaskInteraction:
         # Bound the separate chat context; do not accumulate task state.
         self.conversation = self.conversation.model_copy(update={"messages": self.conversation.messages[-12:]})
         self.conversation_turn = turn
+        if turn.response is not None:
+            self._latest_direct_reply = turn.response
+            self._direct_replies = [*self._direct_replies[-5:], (text, turn.response)]
         self.conversation_state = "completed" if turn.response is not None else "waiting"
         self.focus = None
         return answer
@@ -60,6 +66,23 @@ class TaskInteraction:
             text.strip() and not text.lstrip().startswith("/")
             and self.pending is None and not task_reference_ids(text)
         )
+        latest_direct, self._latest_direct_reply = self._latest_direct_reply, None
+        if unaddressed and callable(getattr(agent, "supports_exact_save", None)):
+            task = self.manager.tasks.get(self.focus) if self.focus is not None else None
+            latest = latest_direct if task is None else None
+            prior = list(self._direct_replies) if task is None else []
+            if task is not None and not task.closed and task.state == "completed":
+                if task.turn is not None and task.turn.result is None:
+                    latest = task.turn.response
+                prior = [(round.text, round.event.turn.response) for round in task.turns
+                         if round.event.state == "completed" and round.event.turn is not None
+                         and round.event.turn.result is None and round.event.turn.response is not None]
+            if task is not None and task.state != "completed":
+                prior = []
+            if latest is not None or prior:
+                save = exact_save(text, latest=latest, prior=prior)
+                if save is not None and agent.supports_exact_save():
+                    return self.accept(text, received_at=received_at, source=source, routing=save)
         if unaddressed and self.focus is not None and not self.explicit_focus:
             task = self.manager.tasks[self.focus]
             competing_reply = task.state == "waiting" and any(
@@ -302,7 +325,9 @@ class TaskInteraction:
                 return messages.TASK_SELECT_PENDING
             elif self.focus is not None:
                 target = self.focus
-            elif any(t.state == "waiting" and not t.closed for t in self.manager.tasks.values()):
+            elif not isinstance(routing, ExactSave) and any(
+                t.state == "waiting" and not t.closed for t in self.manager.tasks.values()
+            ):
                 self.pending = (text, received_at, source)
                 return messages.TASK_SELECT_OWNER
         task = self.manager.tasks.get(target) if target is not None else None

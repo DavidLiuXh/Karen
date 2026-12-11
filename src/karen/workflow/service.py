@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ from .contracts import (
     WorkflowResolution,
 )
 from .evidence import project_artifacts
+from .fixed_daily import DAILY_WORKFLOW_NAME, fixed_daily_graph, is_daily_request
 from .storage import Storage, encode
 from .templates import (
     acceptance_supported,
@@ -40,11 +42,13 @@ from .templates import (
 
 
 class ReusableWorkflows:
-    def __init__(self, *, root_dir, runs_dir, model, observer=None, matching_enabled=False):
+    def __init__(self, *, root_dir, runs_dir, model, observer=None,
+                 matching_enabled=False, fixed_daily_mode="off"):
         self.storage = Storage(root_dir)
         self.runs_dir = Path(runs_dir).absolute()
         self.model = model
         self.matching_enabled = matching_enabled
+        self.fixed_daily_mode = fixed_daily_mode if fixed_daily_mode in {"on", "shadow"} else "off"
         self.observer = observer or Observer()
         self._queue = asyncio.Queue(maxsize=32)
         self._worker = None
@@ -864,7 +868,38 @@ class ReusableWorkflows:
             version=definition.version, parameters=parameters, goal=goal, graph_spec=graph,
         )
 
+    async def _resolve_fixed_daily(self, request):
+        if (
+            self.fixed_daily_mode == "off" or not request.standalone or request.pending is not None
+            or not is_daily_request(request.text)
+        ):
+            return None
+        try:
+            async with asyncio.timeout(2):
+                definition = await self._io(self.storage.load_enabled_named, DAILY_WORKFLOW_NAME)
+                if not self._authorized(definition, request):
+                    raise ValueError("daily_workflow_unauthorized")
+                goal, graph, parameters, missing = instantiate(definition, request, {}, fixed_daily=True)
+                if missing:
+                    raise ValueError("daily_workflow_missing_parameters")
+                graph = fixed_daily_graph(definition, request, graph)
+        except (KeyError, ValueError, OSError, sqlite3.Error, TimeoutError):
+            self.observer.emit("workflow.fixed_daily", data={"mode": self.fixed_daily_mode, "route": "ordinary"})
+            return None
+        self.observer.emit("workflow.fixed_daily", data={
+            "mode": self.fixed_daily_mode, "route": "bound" if self.fixed_daily_mode == "on" else "shadow",
+        })
+        if self.fixed_daily_mode == "shadow":
+            return None
+        return WorkflowResolution(
+            status="matched", reason="fixed_daily_template", workflow_id=definition.workflow_id,
+            version=definition.version, parameters=parameters, goal=goal, graph_spec=graph,
+        )
+
     async def resolve(self, request):
+        fixed = await self._resolve_fixed_daily(request)
+        if fixed is not None:
+            return fixed
         if not self.matching_enabled and request.pending is None:
             return WorkflowResolution(status="no_match", reason="matching_disabled")
         with self.observer.span("workflow.resolve"):

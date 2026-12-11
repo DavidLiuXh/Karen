@@ -65,6 +65,8 @@ from .tools.deepseek_web import (
     deepseek_search_followup_tool,
     deepseek_web_tools,
 )
+from .tools.file_verify import file_verify_html_tool
+from .tools.trending import github_trending_renderer
 from .tools.file_range import READ_RANGE_BYTES, file_read_text_range_tool
 from .tools.git import git_clone_tool
 from .tools.gmail import GmailClient, GmailCredentials
@@ -202,11 +204,17 @@ def create_memory(model, *, rerank_model=None, observer=None) -> ContextMemory:
     )
 
 
+def _text_fast_path_mode():
+    mode = os.environ.get("KAREN_TEXT_FAST_PATH", "on")
+    return mode if mode in {"off", "shadow", "on"} else "off"
+
+
 def create_workflows(model, engine, observer, matching_enabled=False):
     return ReusableWorkflows(
         root_dir=Path.home() / ".Karne" / "workflows",
         runs_dir=engine.config.runs_dir, model=model, observer=observer,
         matching_enabled=matching_enabled,
+        fixed_daily_mode=os.environ.get("KAREN_DAILY_TRENDING_FAST_PATH", "on"),
     )
 
 
@@ -304,6 +312,7 @@ async def register_execution_tools(engine, resources, resources_guard):
         file_read_text_tool,
         file_read_text_range_tool,
         verify_exact_text_tool,
+        file_verify_html_tool,
         file_write_text_tool,
         file_edit_text_tool,
         file_create_directory_tool,
@@ -321,6 +330,7 @@ async def register_execution_tools(engine, resources, resources_guard):
         engine.register_tool(resources_guard.file_tool(
             definition, write=tool_factory in {file_write_text_tool, file_edit_text_tool, file_create_directory_tool},
         ))
+    engine.register_tool(resources_guard.independent_read(github_trending_renderer()))
     engine.register_tool(resources_guard.independent_read(web_read_page_tool()))
     engine.register_tool(resources_guard.file_tool(git_clone_tool(), write=True))
     engine.register_tool(resources_guard.file_tool(
@@ -427,11 +437,14 @@ async def converse(
                     observer.emit("workflow.unavailable", status="failed", data={"reason": "storage_unavailable"})
                     workflows = None
 
+            text_fast_path = _text_fast_path_mode()
+
             def create_agent(channel_engine, store=None):
                 return Karen(
                     intent=IntentRecognizer(
                         model, observer=observer, capabilities=channel_engine.list_capabilities,
                         bound_weixin_delivery=channel_engine is engine,
+                        text_fast_path=text_fast_path,
                     ),
                     engine=channel_engine,
                     memory=memory,

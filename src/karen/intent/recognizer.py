@@ -161,6 +161,10 @@ class InputRouting(IntentContract):
             raise ValueError("No pending task is available to cancel")
 
 
+class RewriteRoutingCandidate(InputRouting):
+    conversation_rewrite: bool = False
+
+
 class Reply(IntentContract):
     outcome: Literal["reply"]
     answer: Text
@@ -418,7 +422,10 @@ class IntentState(TypedDict):
 
 class IntentRecognizer:
     def __init__(self, model: ModelClient, *, observer: Observer | None = None, capabilities=None,
-                 bound_weixin_delivery=False):
+                 bound_weixin_delivery=False, text_fast_path: Literal["off", "shadow", "on"] = "off"):
+        if text_fast_path not in {"off", "shadow", "on"}:
+            raise ValueError("Unknown text fast path mode")
+        self.text_fast_path = text_fast_path
         self.model = model
         self.capabilities = capabilities
         self.bound_weixin_delivery = bound_weixin_delivery
@@ -768,11 +775,22 @@ class IntentRecognizer:
 
     async def classify(
         self, session: IntentSession, user_input: str, *, memory_context: dict | None = None,
-        waiting_tasks: list[dict] | None = None,
+        waiting_tasks: list[dict] | None = None, allow_text_rewrite: bool = False,
     ) -> InputRouting:
         message = Message(role="user", content=user_input)
         pending = bool(session.messages or session.questions)
-        output_schema = InputRouting.model_json_schema()
+        can_consider_rewrite = (
+            allow_text_rewrite and self.text_fast_path != "off"
+            and not waiting_tasks and memory_context is None
+            and not session.questions and not session.bound_workflow_id and session.workflow_pending is None
+            and session.goal is None and len(session.messages) >= 2
+            and session.messages[-1].role == "assistant"
+        )
+        contract = RewriteRoutingCandidate if can_consider_rewrite else InputRouting
+        output_schema = contract.model_json_schema()
+        if can_consider_rewrite:
+            output_schema["properties"]["conversation_rewrite"].pop("default", None)
+            output_schema.setdefault("required", []).append("conversation_rewrite")
         # Ask the provider for an explicit decision, but keep the runtime default
         # conservative for older or incomplete structured responses.
         output_schema["properties"]["conversation_answer"].pop("default", None)
@@ -788,6 +806,7 @@ class IntentRecognizer:
                 task_instruction=(
                     prompt_text.ROUTING_TASK_INSTRUCTION
                     + (prompt_text.UNASSIGNED_INPUT_ROUTING_INSTRUCTION if waiting_tasks else "")
+                    + (prompt_text.TEXT_REWRITE_ROUTING_INSTRUCTION if can_consider_rewrite else "")
                 ),
                 input_data={
                     "text": message.content,
@@ -812,7 +831,27 @@ class IntentRecognizer:
                 },
                 output_schema=output_schema,
             )
-            routing = await self._validated(request, InputRouting)
+            classified = await self._validated(request, contract)
+            routing = classified
+            if can_consider_rewrite:
+                routing = InputRouting.model_validate(classified.model_dump(exclude={"conversation_rewrite"}))
+                candidate = (
+                    classified.conversation_rewrite
+                    and routing.task_relation == "continue"
+                    and routing.handling == "assess" and routing.input_types == ["task_request"]
+                    and not routing.schedule_reminder and routing.weixin_message is None
+                )
+                self.observer.emit("intent.text_fast_path", data={
+                    "mode": self.text_fast_path, "candidate": "visible_rewrite" if candidate else None,
+                    "applied": candidate and self.text_fast_path == "on",
+                })
+                if candidate and self.text_fast_path == "on":
+                    # Reuse the existing direct response path and full visible
+                    # conversation, rather than a new model stage or task.
+                    routing = InputRouting.model_validate({
+                        **routing.model_dump(), "input_types": ["question"], "handling": "respond",
+                        "conversation_answer": True,
+                    })
             # Without a selected task, continue retains the input for explicit assignment.
             if not waiting_tasks or routing.task_relation == "new":
                 routing.check_session(session)

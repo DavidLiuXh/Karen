@@ -150,7 +150,10 @@ class TaskInteraction:
                 return messages.TASK_SELECT_OWNER
         if unaddressed and self.focus is None and chat_available:
             try:
-                routing = await agent.intent.classify(self.conversation, text)
+                options = ({"allow_text_rewrite": True}
+                           if latest_direct is not None
+                           and getattr(agent.intent, "text_fast_path", "off") != "off" else {})
+                routing = await agent.intent.classify(self.conversation, text, **options)
             except (ModelCallError, ValueError, TimeoutError):
                 # Preserve the established task path and its raw-input failure handling.
                 routing = None

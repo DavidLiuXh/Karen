@@ -339,6 +339,9 @@ async def test_cli_registers_and_authorizes_all_available_tools(
     policy = all_capabilities_policy(agents[0].engine)
     expected_tools = {
         "file.read_text@1.0.0",
+        "file.verify_text_sha256@1.0.0",
+        "file.verify_html@1.0.0",
+        "github.render_daily_trending@1.0.0",
         "file.read_text_range@1.0.0",
         "file.write_text@1.0.0",
         "file.edit_text@1.0.0",
@@ -355,6 +358,9 @@ async def test_cli_registers_and_authorizes_all_available_tools(
         expected_tools.add("deepseek.fetch_search_results@1.0.0")
         expected_tools.add("deepseek.search_followup@1.0.0")
     assert set(policy.allowed_tools) == expected_tools
+    fixed_tools = {"file.verify_html@1.0.0", "github.render_daily_trending@1.0.0"}
+    assert not fixed_tools & set(agents[0]._execution_policy().allowed_tools)
+    assert fixed_tools <= set(agents[0]._execution_policy(workflow_tools=True).allowed_tools)
     assert set(policy.allowed_side_effect_tools) == {
         "file.write_text@1.0.0",
         "file.edit_text@1.0.0",

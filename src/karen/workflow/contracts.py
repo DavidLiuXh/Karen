@@ -298,6 +298,7 @@ class WorkflowRequest(Contract):
     capabilities: list[str]
     memory_context: dict = Field(default_factory=dict)
     pending: dict | None = None
+    standalone: bool = False
 
     @field_validator("received_at")
     @classmethod

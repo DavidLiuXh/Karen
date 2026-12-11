@@ -244,6 +244,14 @@ TASK_STATE_LABELS = {
     "interrupted": "本轮中断",
 }
 
+TURN_DESKTOP_OUTCOMES = {
+    "completed": "本轮成功。回到 Karen 查看结果。",
+    "failed": "本轮失败。回到 Karen 查看原因。",
+    "waiting": "需要澄清。回到 Karen 查看问题并回复。",
+    "waiting_approval": "需要审核。回到 Karen 查看详情并决定是否批准。",
+}
+TURN_DESKTOP_TASK = "[{task_id}] {text}"
+
 # Native scheduled tasks
 SCHEDULE_UNAVAILABLE = "定时任务存储未打开，本次未接受操作。"
 SCHEDULE_EMPTY = "还没有定时任务。用 /schedule 每天中午12点生成GitHub趋势的精美HTML页面 新增；/schedule 后也可用自然语言修改、删除或立即执行。"

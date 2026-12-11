@@ -23,6 +23,7 @@ from .message import messages
 from .observability import Observer
 from .observability.viewer import TraceStore
 from .task.addressing import task_reference_ids
+from .task.exact_save import ExactSave, VERIFY, VERSION, WRITER, build_exact_save
 from .task.resources import ExecutionResources
 from .workflow import CompletedWorkflowRun, ReusableWorkflows, WorkflowRequest
 
@@ -171,6 +172,25 @@ class Karen:
             raise ValueError("NOT_A_CONVERSATION_QUESTION")
         return await self.advance(session, text, routing=routing, received_at=received_at)
 
+    def supports_exact_save(self):
+        return callable(getattr(self.engine, "run_graph", None)) and {
+            (WRITER, VERSION), (VERIFY, VERSION),
+        } <= {(cap.name, cap.version) for cap in self.engine.list_capabilities() if cap.kind == "tool"}
+
+    def _execution_policy(self, *, exact_save=False):
+        policy = all_capabilities_policy(self.engine)
+        verify = f"{VERIFY}@{VERSION}"
+        if exact_save:
+            writer = f"{WRITER}@{VERSION}"
+            policy.allowed_tools = [tool for tool in policy.allowed_tools if tool in {writer, verify}]
+            policy.allowed_side_effect_tools = [
+                tool for tool in policy.allowed_side_effect_tools if tool == writer
+            ]
+        else:
+            # Internal verifier contracts need not inflate the general planner prompt.
+            policy.allowed_tools = [tool for tool in policy.allowed_tools if tool != verify]
+        return policy
+
     async def advance(
         self,
         session: IntentSession,
@@ -222,6 +242,25 @@ class Karen:
                             outcome["outcome"] = turn.result.execution_status
                             input_outcome.update(outcome)
                             return turn
+                    if isinstance(routing, ExactSave):
+                        with self.observer.span("turn", request_id=session.request_id) as outcome:
+                            goal, graph = build_exact_save(routing, session.request_id)
+                            session = session.model_copy(update={
+                                "goal": goal, "messages": (*session.messages, Message(role="user", content=user_input)),
+                            })
+                            warnings = []
+                            self._capture(session, "user_message", input_payload, warnings, occurred_at=received_at)
+                            self.observer.emit("task.exact_save", data={"source_bytes": len(routing.body.encode("utf-8"))})
+                            self._capture(session, "goal_created", goal.model_dump(mode="json"), warnings)
+                            result, deliveries = await self._run_goal(
+                                session, policy, cancellation_token, task_id, turn_id, trace_id,
+                                graph_spec=graph,
+                            )
+                            outcome["outcome"] = result.execution_status
+                            input_outcome.update(outcome)
+                            return self._completed_turn(
+                                session, result, None, warnings, trace_id, deliveries, allow_workflow_extract=False,
+                            )
                     try:
                         routing = routing or await self.intent.classify(session, user_input)
                     except BaseException:
@@ -354,7 +393,7 @@ class Karen:
                       occurred_at=session.reference_time_utc)
         if self.workflows is None:
             raise RunFailure("BOUND_WORKFLOW_UNAVAILABLE", "Workflow service is unavailable")
-        policy = policy or all_capabilities_policy(self.engine)
+        policy = policy or self._execution_policy()
         request = WorkflowRequest(
             text=text, request_id=session.request_id, conversation_id=session.conversation_id,
             received_at=session.reference_time_utc, timezone=session.timezone, policy=policy,
@@ -537,7 +576,7 @@ class Karen:
                     conversation_id=session.conversation_id,
                     received_at=session.reference_time_utc or received_at,
                     timezone=session.timezone,
-                    policy=policy or all_capabilities_policy(self.engine),
+                    policy=policy or self._execution_policy(),
                     capabilities=[f"{c.name}@{c.version}" for c in self.engine.list_capabilities()],
                     memory_context=recall_decision_context(memory_context) if memory_context is not None else {},
                     pending=session.workflow_pending,
@@ -669,9 +708,11 @@ class Karen:
 
         return {"tool_approval": check}
 
-    async def _run_goal(self, session, policy, cancellation_token, task_id, turn_id, trace_id, workflow):
+    async def _run_goal(
+        self, session, policy, cancellation_token, task_id, turn_id, trace_id, workflow=None, *, graph_spec=None,
+    ):
         if policy is None:
-            policy = all_capabilities_policy(self.engine)
+            policy = self._execution_policy(exact_save=graph_spec is not None)
         recovery = self._approval_options(task_id, turn_id)
         if self.link_run is not None and task_id and turn_id and callable(getattr(self.engine, "resume", None)):
             def link(run_id):
@@ -708,6 +749,11 @@ class Karen:
                             result=result,
                             request_id=session.request_id,
                         )
+                elif graph_spec is not None:
+                    result = await self.engine.run_graph(
+                        goal=session.goal, graph_spec=graph_spec, policy=policy,
+                        cancellation_token=cancellation_token, **recovery,
+                    )
                 else:
                     result = await self.engine.run(
                         goal=session.goal, policy=policy, cancellation_token=cancellation_token,
@@ -739,6 +785,7 @@ class Karen:
                     )
                 turn = self._completed_turn(
                     session, result, None, [], trace_id, deliveries, None, matched_workflow=bool(workflow),
+                    allow_workflow_extract=not (session.goal and session.goal.context.get("exact_reply_save") is True),
                 )
                 self.finish_memory_request(session)
                 return turn
@@ -768,7 +815,10 @@ class Karen:
             return self.snapshot_deliveries(task_id, turn_id, result)
         return ()
 
-    def _completed_turn(self, session, result, recalled, warnings, trace_id, deliveries, workflow, *, matched_workflow=False):
+    def _completed_turn(
+        self, session, result, recalled, warnings, trace_id, deliveries, workflow=None, *,
+        matched_workflow=False, allow_workflow_extract=True,
+    ):
         if result.execution_status == "AWAITING_APPROVAL":
             return TaskTurn(session, result, recalled, tuple(warnings), trace_id)
         public_result = result.model_dump(
@@ -787,7 +837,10 @@ class Karen:
             },
         )
         self._capture(session, "task_result", public_result, warnings)
-        if self.workflows is not None and not (matched_workflow or (workflow and workflow.status == "matched")):
+        if (
+            allow_workflow_extract and self.workflows is not None
+            and not (matched_workflow or (workflow and workflow.status == "matched"))
+        ):
             self.workflows.submit(
                 CompletedWorkflowRun(
                     text=next(

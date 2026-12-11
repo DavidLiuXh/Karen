@@ -213,10 +213,11 @@ few-shot：查询对象、当前任务和外部历史的边界。
 """
 QUERY += QUERY_EXAMPLES
 
-RERANK = """按当前问题对主候选 ranking 排序，每个主候选恰好出现一次，附 relevant/uncertain/irrelevant 与简短依据。
+RERANK = """按当前问题对主候选 ranking 排序，每个主候选恰好出现一次，标记 relevant/uncertain/irrelevant。
 只能使用给出的 memory_id；关联记录仅帮助解释版本，不另造候选。排名不是事实真伪概率。
 明确不相关者 irrelevant，无答案不能硬凑记忆。历史状态、来源与时间规则不由精排改写。
-relevant 的 reason 按共用相关性规则说明具体贡献。
+按共用相关性规则判断相关记忆的具体贡献；完成相同核验，只输出每条的 memory_id 和 relevance，不输出逐条 reason。
+历史定位仍按对应规则提供 history_reason，不能用排名替代来源核验。
 同一对象、属性与统计口径有明确后续更新时，优先提供该更新及必要的旧值对照，
 不能因旧记录措辞更接近问题而只保留旧值。较晚时间本身不证明事实已纠正，仍须核对更新含义与来源。
 旧任务的时间范围、交付格式、内容范围等任务约定不是用户的长期默认偏好。

@@ -114,7 +114,14 @@ class InputRouting(IntentContract):
     handling: Literal["respond", "assess", "cancel"]
     task_relation: Literal["new", "continue"]
     reason: Text = Field(max_length=1000)
-    conversation_answer: bool = False
+    conversation_answer: bool = Field(
+        default=False,
+        description=(
+            "True only for self-contained stable general knowledge or a follow-up answerable "
+            "from the visible conversation alone. False if personal memory, current status, "
+            "sources, action, or task clarification is needed or uncertain."
+        ),
+    )
     capability_question: bool = False
     schedule_reminder: bool = False
     weixin_message: str | None = Field(default=None, min_length=1, max_length=2000)
@@ -765,6 +772,11 @@ class IntentRecognizer:
     ) -> InputRouting:
         message = Message(role="user", content=user_input)
         pending = bool(session.messages or session.questions)
+        output_schema = InputRouting.model_json_schema()
+        # Ask the provider for an explicit decision, but keep the runtime default
+        # conservative for older or incomplete structured responses.
+        output_schema["properties"]["conversation_answer"].pop("default", None)
+        output_schema.setdefault("required", []).append("conversation_answer")
         with self.observer.span("intent.classify"):
             request = ModelRequest(
                 role="intent_router",
@@ -798,7 +810,7 @@ class IntentRecognizer:
                     ]} if waiting_tasks else {}),
                     **({"memory": memory_context} if memory_context is not None else {}),
                 },
-                output_schema=InputRouting.model_json_schema(),
+                output_schema=output_schema,
             )
             routing = await self._validated(request, InputRouting)
             # Without a selected task, continue retains the input for explicit assignment.

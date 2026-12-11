@@ -41,7 +41,9 @@ async def run_console(
                     }
                     if files:
                         payload["deliveries"] = files
-                    if event.turn is not None and event.turn.result is not None:
+                    if event.state == "waiting_approval":
+                        payload["approval"] = event.approval
+                    elif event.turn is not None and event.turn.result is not None:
                         payload["result"] = event.turn.result.model_dump(mode="json")
                     if schedule is not None:
                         payload["schedule_id"] = schedule.schedule_id
@@ -63,7 +65,8 @@ async def run_console(
                         )
                     display(output)
                 turn = event.turn
-                if turn is not None and (turn.response is not None or turn.result is not None):
+                if (event.state != "waiting_approval" and turn is not None
+                        and (turn.response is not None or turn.result is not None)):
                     warnings = (
                         *turn.memory_warnings,
                         *manager.agent.record_response(turn.session, text, trace_id=turn.trace_id),

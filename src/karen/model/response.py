@@ -230,6 +230,13 @@ def format_result(result: RunResult) -> str:
 
 
 def format_task_event(event, *, json_output=False):
+    if event.state == "waiting_approval":
+        approval = event.approval
+        summary = json.dumps(approval["summary"], ensure_ascii=False, indent=2)
+        return messages.TASK_APPROVAL_REQUEST.format(
+            task_id=event.task_id, tool=approval["tool"], approval_id=approval["approval_id"],
+            summary="\n".join(f"    {line}" for line in summary.split("\n")),
+        )
     if event.state == "interrupted":
         if event.error == "RESUME_SIDE_EFFECT_UNCERTAIN":
             return messages.TASK_RESUME_UNCERTAIN.format(node_id=event.blocked_node, task_id=event.task_id)

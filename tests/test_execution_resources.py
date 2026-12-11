@@ -1,7 +1,10 @@
 """Dynamic graph isolation and actual handler-boundary file lease behavior."""
 
 import asyncio
+import json
 import time
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,8 +20,10 @@ from dynamic_graph import (
 )
 from dynamic_graph.execution.errors import ToolCallError
 
+from karen import Karen
 from karen.capabilities import all_capabilities_policy
 from karen.task.resources import ExecutionResources
+from karen.tools.run_artifacts import run_artifacts_tool
 
 TEXT = {"type": "string"}
 OBJECT = {
@@ -433,6 +438,184 @@ async def test_file_scope_and_independent_read_declaration_do_not_expand_permiss
     assert wrapped.input_schema == definition.input_schema
     assert wrapped.output_schema == definition.output_schema
     assert wrapped.read_only == definition.read_only
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_approval_checks_canonical_local_targets_and_keeps_existing_scope(tmp_path, read_only):
+    guard = ExecutionResources()
+    temporary = tmp_path / "tmp"
+    temporary.mkdir()
+    guard._temporary_root = temporary.resolve()
+    outside = tmp_path / "tmp-other"
+    outside.mkdir()
+    target = outside / "report"
+    alias = temporary / "latest"
+    alias.symlink_to(target)
+    definition = replace(tool(None), read_only=read_only)
+    guard.file_tool(definition, root=tmp_path)
+
+    assert guard.approval_input("demo.file@1.0.0", read_only, {"path": "tmp/report"}) == (
+        {"path": str(temporary / "report")}, None,
+    )
+    for path in (str(target), "tmp/../tmp-other/report", "tmp/latest"):
+        assert guard.approval_input("demo.file@1.0.0", read_only, {"path": path}) == (
+            {"path": str(target)}, {"target": str(target), "parameter_summary": {}},
+        )
+    guard.file_tool(definition, root=temporary)
+    with pytest.raises(ToolCallError, match="RESOURCE_PATH_INVALID"):
+        guard.approval_input("demo.file@1.0.0", read_only, {"path": "latest"})
+
+
+def test_only_known_independent_reads_bypass_approval_without_a_local_path():
+    guard = ExecutionResources()
+    assert guard._temporary_root == Path("/tmp").resolve()
+    request = {"query": "private notebook title"}
+    tool_key = "demo.file@1.0.0"
+    assert guard.approval_input(tool_key, True, request)[1] == {
+        "target": None, "parameter_summary": {"query": {"bytes": 22}},
+    }
+    guard.independent_read(replace(tool(None), read_only=True))
+    assert guard.approval_input(tool_key, True, request) == (request, None)
+    assert guard.approval_input(tool_key, False, request)[1]
+
+
+def test_tmp_input_does_not_exempt_tools_with_external_effects():
+    guard = ExecutionResources()
+    guard.file_tool(replace(tool(None), read_only=False), external_effects=True)
+    canonical = str(Path("/tmp").resolve() / "attachment")
+    assert guard.approval_input("demo.file@1.0.0", False, {"path": "attachment"}) == (
+        {"path": canonical}, {"target": canonical, "parameter_summary": {}},
+    )
+
+
+async def test_bound_file_tool_rejects_target_redirected_during_lease_wait(tmp_path, monkeypatch):
+    guard = ExecutionResources()
+    called = []
+    selected = tmp_path / "approved"
+    selected.write_text("approved")
+    redirected = tmp_path / "redirected"
+    redirected.write_text("different")
+
+    async def handler(data, ctx):
+        called.append(data)
+
+    async def acquire(owner, path, write, ctx):
+        selected.unlink()
+        selected.symlink_to(redirected)
+
+    monkeypatch.setattr(guard, "_acquire", acquire)
+    wrapped = guard.file_tool(tool(handler), root=tmp_path)
+    call = context("approved")
+    call.bound_dispatch = True
+    async with guard.run([]):
+        with pytest.raises(ToolCallError, match="RESOURCE_PATH_CHANGED"):
+            await wrapped.handler({"path": str(selected)}, call)
+    assert not called
+
+
+async def test_real_run_artifact_read_requires_approval_of_current_target(tmp_path):
+    temporary = tmp_path / "tmp"
+    temporary.mkdir()
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    guard = ExecutionResources()
+    guard._temporary_root = temporary.resolve()
+
+    directories = []
+    for name, contents in (("a", "previous report"), ("b", "next report")):
+        run = runs / (name * 32)
+        artifacts = run / "artifacts"
+        artifacts.mkdir(parents=True)
+        (run / "manifest.json").write_text('{"terminal":true}')
+        (run / "events.jsonl").write_text(json.dumps({
+            "event_type": "node_returned", "payload_ref": "artifacts/report.json",
+        }) + "\n")
+        (artifacts / "report.json").write_text(json.dumps({"content": contents}))
+        directories.append(artifacts)
+
+    link = runs / "latest"
+    link.symlink_to(directories[0], target_is_directory=True)
+    engine = DynamicGraphEngine(
+        config=EngineConfig(runs_dir=runs), models=ModelBindings(FakeModelClient(), FakeModelClient()),
+    )
+    original = run_artifacts_tool(runs)
+    calls = []
+
+    async def counted_read(inputs, ctx):
+        calls.append(inputs["path"])
+        return await original.handler(inputs, ctx)
+
+    reader = guard.file_tool(replace(original, handler=counted_read), root=runs)
+    engine.register_tool(reader)
+    schema = reader.output_schema["properties"]["files"]
+    graph = GraphSpec.model_validate({
+        "dsl_version": "1.0",
+        "state_fields": {
+            "files": {
+                "value_schema": schema,
+                "update_schema": schema,
+                "initial": {"literal": []},
+                "reducer": {"name": "builtin.replace", "version": "1.0.0"},
+            },
+        },
+        "nodes": [{
+            "id": "read",
+            "kind": "tool",
+            "capability": {"name": reader.name, "version": reader.version},
+            "input_schema": reader.input_schema,
+            "output_schema": reader.output_schema,
+            "input_bindings": {"path": {"source": "input", "pointer": "/path"}},
+            "writes": [{"field": "files", "output_pointer": "/files"}],
+            "depends_on": [],
+        }],
+        "outputs": {"files": {"source": "state", "field": "files", "pointer": ""}},
+    })
+    approved = set()
+    agent = Karen(
+        intent=None, engine=engine, resources=guard,
+        approved_call=lambda turn_id, approval_id: approval_id in approved,
+    )
+    policy = all_capabilities_policy(engine)
+    options = agent._approval_options("task-1", "turn-1")
+    async with guard.run(engine.list_capabilities()):
+        result = await engine.run_graph(
+            goal=GoalSpec(
+                objective="Read an existing artifact",
+                inputs={"path": "latest"},
+                output_schema={
+                    "type": "object",
+                    "properties": {"files": schema},
+                    "required": ["files"],
+                    "additionalProperties": False,
+                },
+            ),
+            graph_spec=graph, policy=policy, on_run_started=lambda _: None, **options,
+        )
+    assert result.execution_status == "AWAITING_APPROVAL"
+    approval = result.approval_requests[0]
+    assert approval["summary"]["target"] == str(directories[0])
+    assert calls == []
+
+    approved.add(approval["approval_id"])
+    link.unlink()
+    link.symlink_to(directories[1], target_is_directory=True)
+
+    async def resume():
+        async with guard.run(engine.list_capabilities()):
+            return await engine.resume(run_id=result.run_id, policy=policy, **options)
+
+    result = await resume()
+    assert result.execution_status == "AWAITING_APPROVAL"
+    new_approval = result.approval_requests[0]
+    assert new_approval["approval_id"] != approval["approval_id"]
+    assert new_approval["summary"]["target"] == str(directories[1])
+    assert calls == []
+
+    approved.add(new_approval["approval_id"])
+    result = await resume()
+    assert result.execution_status == "COMPLETED"
+    assert calls == [str(directories[1])]
+    assert json.loads(result.outputs["files"][0]["content"]) == {"content": "next report"}
 
 
 async def test_file_ranges_preserve_unicode_and_do_not_return_whole_file(tmp_path):

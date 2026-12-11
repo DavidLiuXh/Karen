@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from dynamic_graph import (
@@ -9,13 +10,17 @@ from dynamic_graph import (
     EvaluatorDefinition,
     ExecutionPolicy,
     FakeModelClient,
+    GoalSpec,
     ModelBindings,
     ReducerDefinition,
     ToolDefinition,
 )
+from dynamic_graph.graph.spec import GraphSpec
 from intent_helpers import TaskIntentModel
 
 from karen import IntentRecognizer, IntentSession, Karen
+from karen.task import TaskInteraction, TaskManager
+from karen.task.storage import TaskStore
 
 
 def ready():
@@ -225,6 +230,101 @@ async def test_explicit_restrictive_policy_is_not_expanded(tmp_path):
     policy = json.loads(next(tmp_path.glob("*/policy.json")).read_text())
     assert policy == explicit.model_dump(mode="json")
     assert explicit.allowed_tools == [] and explicit.allowed_evaluators == []
+
+
+@pytest.mark.parametrize("approved, restart_after_approval, use_workflow", [
+    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+])
+async def test_approval_survives_restart_and_decides_original_tool_call(
+    tmp_path, approved, restart_after_approval, use_workflow,
+):
+    calls = []
+    workflow_outcomes = []
+
+    class Workflows:
+        auto_extract = True
+
+        async def bind(self, workflow_id, request):
+            assert workflow_id == "saved-workflow"
+            goal = GoalSpec.model_validate({
+                **ready()["decision"]["goal"], "request_id": request.request_id,
+                "success_criteria": [{"id": "draft", "description": "输出中文邮件草稿"}],
+            })
+            return SimpleNamespace(
+                goal=goal, graph_spec=GraphSpec.model_validate(capability_graph("tool")["graph"]),
+                workflow_id=workflow_id, version=1, status="matched",
+            )
+
+        def record_outcome(self, **outcome):
+            workflow_outcomes.append(outcome)
+
+    def open_manager(responses, decisions):
+        store = TaskStore(tmp_path / "tasks")
+        planner = FakeModelClient(responses)
+        engine = DynamicGraphEngine(
+            config=EngineConfig(runs_dir=tmp_path / "runs"),
+            models=ModelBindings(planner, FakeModelClient()),
+        )
+        register_capabilities(engine, calls)
+        agent = Karen(
+            intent=IntentRecognizer(TaskIntentModel(decisions)), engine=engine,
+            link_run=store.link_run, approved_call=store.approved_call,
+            execution_workflow=store.execution_workflow,
+            workflows=Workflows() if use_workflow else None,
+        )
+        return TaskManager(agent, store=store, max_concurrent=1), planner
+
+    manager, planner = open_manager([capability_graph("tool")], [ready()])
+    try:
+        task = manager.submit(
+            "生成中文邮件草稿", IntentSession(),
+            bound_workflow_id="saved-workflow" if use_workflow else None,
+        )
+        await manager.drain()
+        event = manager.events.get_nowait()
+        assert task.state == "waiting_approval", task.error
+        assert event.state == "waiting_approval"
+        assert not calls and len(planner.requests) == (0 if use_workflow else 1)
+        assert not workflow_outcomes
+        approval_id = event.approval["approval_id"]
+        run_id = event.turn.result.run_id
+    finally:
+        await manager.close()
+        manager.store.close()
+
+    manager, planner = open_manager([], [])
+    try:
+        assert manager.restore_interrupted() == 0
+        assert manager.tasks[task.task_id].state == "waiting_approval"
+        interaction = TaskInteraction(manager, IntentSession())
+        assert approval_id in await interaction.accept_input(f"/task {task.task_id}")
+        assert not manager.decide_approval("wrong-id", approved=True)
+        assert not manager.decide_approval(approval_id, approved=True, source={"owner": "unknown"})
+        command = "/approve" if approved else "/deny"
+        assert approval_id in await interaction.accept_input(f"{command} {approval_id}")
+        assert not manager.decide_approval(approval_id, approved=True)
+        if restart_after_approval:
+            await manager.close()
+            manager.store.close()
+            assert not calls
+            manager, planner = open_manager([], [])
+            assert manager.restore_interrupted() == 1
+        await manager.drain()
+        resumed = manager.tasks[task.task_id]
+        assert resumed.turn_count == 1
+        assert resumed.state == ("completed" if approved else "cancelled"), resumed.error
+        assert calls == (["write"] if approved else [])
+        assert not planner.requests
+        if approved:
+            assert resumed.turn.result.run_id == run_id
+            assert resumed.turn.result.outputs == {"draft": "中文邮件草稿"}
+        if use_workflow:
+            [outcome] = workflow_outcomes
+            assert outcome["workflow_id"] == "saved-workflow"
+            assert outcome["version"] == 1 and outcome["result"].run_id == run_id
+    finally:
+        await manager.close()
+        manager.store.close()
 
 
 async def test_explicit_policy_without_side_effect_permission_prevents_execution(tmp_path):

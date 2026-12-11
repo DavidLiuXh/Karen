@@ -42,7 +42,7 @@ class TaskInteraction:
             )
             if task.closed or competing_reply:
                 self.focus = None
-            elif task.state not in {"waiting", "interrupted"}:
+            elif task.state not in {"waiting", "interrupted", "waiting_approval"}:
                 try:
                     session = self.manager.session_for(task)
                 except TaskStorageError:
@@ -104,6 +104,22 @@ class TaskInteraction:
         parts = text.split(maxsplit=1)
         command = parts[0]
         rest = parts[1] if len(parts) == 2 else ""
+        if command in {"/approve", "/deny"}:
+            if len(rest.split()) != 1:
+                return messages.TASK_APPROVAL_USAGE.format(command=command)
+            approved = command == "/approve"
+            try:
+                accepted = self.manager.decide_approval(
+                    rest, approved=approved, source=source,
+                )
+            except (OSError, sqlite3.Error, TaskStorageError):
+                return messages.TASK_STORAGE_UNAVAILABLE
+            if not accepted:
+                return messages.TASK_APPROVAL_MISSING
+            if approved:
+                self.submitted_source = source
+                return messages.TASK_APPROVAL_ACCEPTED.format(approval_id=rest)
+            return messages.TASK_APPROVAL_DENIED.format(approval_id=rest)
         if command == "/workflow":
             args = rest.split()
             if len(args) != 2 or args[0] != "extract":
@@ -183,7 +199,9 @@ class TaskInteraction:
                 self.focus = None
             return messages.TASK_CANCEL_REQUESTED.format(task_id=rest)
         elif command == "/help":
-            return messages.TASK_HELP + (messages.TASK_HISTORY_HELP if self.manager.store else "")
+            if self.manager.store is None:
+                return messages.TASK_HELP
+            return messages.TASK_HELP + messages.TASK_HISTORY_HELP + "\n" + messages.TASK_APPROVAL_HELP
         elif command == "/reply":
             args = rest.split(maxsplit=1)
             if not args:
@@ -192,6 +210,8 @@ class TaskInteraction:
             task = self.manager.tasks.get(target)
             if task is None:
                 return messages.TASK_UNKNOWN
+            if task.state == "waiting_approval":
+                return messages.TASK_APPROVAL_WAITING.format(task_id=target)
             if len(args) == 2:
                 text = args[1]
             else:
@@ -241,6 +261,9 @@ class TaskInteraction:
             elif any(t.state == "waiting" and not t.closed for t in self.manager.tasks.values()):
                 self.pending = (text, received_at, source)
                 return messages.TASK_SELECT_OWNER
+        task = self.manager.tasks.get(target) if target is not None else None
+        if task is not None and task.state == "waiting_approval":
+            return messages.TASK_APPROVAL_WAITING.format(task_id=target)
         try:
             task = self.manager.submit(
                 text, self.session, task_id=target, received_at=received_at, source=source,

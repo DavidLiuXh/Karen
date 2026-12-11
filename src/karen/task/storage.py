@@ -72,9 +72,12 @@ class TaskStore:
             """)
             with self.db:
                 columns = {row["name"] for row in self.db.execute("PRAGMA table_info(task_turns)")}
-                for column in ("resume_session", "input_source", "delivery_session"):
+                for column in ("resume_session", "input_source", "delivery_session",
+                               "approval_json", "approved_id", "execution_workflow"):
                     if column not in columns:
                         self.db.execute(f"ALTER TABLE task_turns ADD COLUMN {column} TEXT")
+                if "source_row_id" not in columns:
+                    self.db.execute("ALTER TABLE task_turns ADD COLUMN source_row_id INTEGER")
                 self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS turn_source ON task_turns(input_source)")
                 self.db.execute("CREATE TABLE IF NOT EXISTS task_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 self.db.execute("""
@@ -133,26 +136,51 @@ class TaskStore:
 
     def latest_turn(self, task_id):
         return self.db.execute("""
-            SELECT turn_id, text, received_at, state, was_running, run_id, trace_id
+            SELECT turn_id, text, received_at, state, was_running, run_id, trace_id,
+                   approval_json, approved_id, input_source, source_row_id
             FROM task_turns WHERE task_id=? ORDER BY turn_no DESC LIMIT 1
         """, (task_id,)).fetchone()
 
-    def requeue(self, task_id, turn_id, *, run_id=None, source_key=None):
+    def requeue(self, task_id, turn_id, *, run_id=None, source_key=None, source_row_id=None,
+                approval_id=None):
         with self.db:
             changed = self.db.execute("""
-                UPDATE task_turns SET state='queued', input_source=?, delivery_session=NULL
-                WHERE task_id=? AND turn_id=? AND state='interrupted' AND (was_running=0 OR (run_id=? AND resume_session IS NOT NULL))
+                UPDATE task_turns SET state='queued', input_source=?, source_row_id=?,
+                    delivery_session=NULL, approved_id=COALESCE(?, approved_id)
+                WHERE task_id=? AND turn_id=?
+                  AND ((? IS NULL AND state='interrupted') OR
+                    (state='waiting_approval' AND json_extract(approval_json, '$.approval_id')=?))
+                  AND (was_running=0 OR (run_id=? AND resume_session IS NOT NULL))
                   AND turn_no=(SELECT MAX(turn_no) FROM task_turns WHERE task_id=?)
-            """, (source_key, task_id, turn_id, run_id, task_id))
+            """, (source_key, source_row_id, approval_id, task_id, turn_id, approval_id,
+                  approval_id, run_id, task_id))
             if changed.rowcount != 1:
                 raise ValueError("TASK_NOT_WAITING")
 
-    def link_run(self, task_id, turn_id, run_id, session, trace_id):
+    def approved_call(self, turn_id, approval_id):
+        return self.db.execute("""
+            SELECT 1 FROM task_turns WHERE turn_id=? AND state='running' AND approved_id=?
+        """, (turn_id, approval_id)).fetchone() is not None
+
+    def reject_approval(self, turn_id, approval_id, answer):
         with self.db:
             changed = self.db.execute("""
-                UPDATE task_turns SET run_id=?, trace_id=?, request_id=?, resume_session=?
+                UPDATE task_turns SET state='cancelled', approved_id=NULL, resume_session=NULL,
+                    deliverables_json=?
+                WHERE turn_id=? AND state='waiting_approval'
+                    AND json_extract(approval_json, '$.approval_id')=?
+            """, (json.dumps([{"kind": "text", "text": answer}], ensure_ascii=False),
+                  turn_id, approval_id))
+            return changed.rowcount == 1
+
+    def link_run(self, task_id, turn_id, run_id, session, trace_id, *, workflow=None):
+        with self.db:
+            changed = self.db.execute("""
+                UPDATE task_turns SET run_id=?, trace_id=?, request_id=?, resume_session=?,
+                    execution_workflow=?
                 WHERE task_id=? AND turn_id=? AND state='running' AND run_id IS NULL
-            """, (run_id, trace_id, session.request_id, session.model_dump_json(), task_id, turn_id))
+            """, (run_id, trace_id, session.request_id, session.model_dump_json(),
+                  json.dumps(workflow) if workflow is not None else None, task_id, turn_id))
             if changed.rowcount != 1:
                 raise TaskStorageError("TASK_RUN_LINK_FAILED")
 
@@ -162,6 +190,13 @@ class TaskStore:
         ).fetchone()
         return IntentSession.model_validate_json(row["resume_session"])
 
+    def execution_workflow(self, turn_id):
+        row = self.db.execute(
+            "SELECT execution_workflow FROM task_turns WHERE turn_id=?", (turn_id,)
+        ).fetchone()
+        if row is not None and row["execution_workflow"] is not None:
+            return json.loads(row["execution_workflow"])
+
     def interrupted_suffix(self, task_id):
         return self.db.execute("""
             SELECT turn_id, text, was_running FROM task_turns
@@ -170,7 +205,8 @@ class TaskStore:
             ), 0) ORDER BY turn_no
         """, (task_id, task_id))
 
-    def enqueue(self, task_id, title, session, turn_id, text, received_at, turn_no, *, source_key=None):
+    def enqueue(self, task_id, title, session, turn_id, text, received_at, turn_no, *,
+                source_key=None, source_row_id=None):
         with self.db:
             if turn_no == 1:
                 self.db.execute(
@@ -178,9 +214,10 @@ class TaskStore:
                     (task_id, title, session.model_dump_json()),
                 )
             self.db.execute("""
-                INSERT INTO task_turns(turn_id, task_id, turn_no, text, received_at, state, input_source)
-                VALUES (?, ?, ?, ?, ?, 'queued', ?)
-            """, (turn_id, task_id, turn_no, text, received_at.isoformat(), source_key))
+                INSERT INTO task_turns(turn_id, task_id, turn_no, text, received_at, state,
+                                       input_source, source_row_id)
+                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+            """, (turn_id, task_id, turn_no, text, received_at.isoformat(), source_key, source_row_id))
 
     def start(self, turn_id):
         with self.db:
@@ -189,18 +226,21 @@ class TaskStore:
             )
 
     def settle(self, task_id, turn_id, session, state, *, trace_id=None, run_id=None,
-               error=None, deliverables=()):
+               error=None, deliverables=(), approval=None):
         serialized = session.model_dump_json()
         with self.db:
             self.db.execute("UPDATE tasks SET session=? WHERE task_id=?", (serialized, task_id))
             self.db.execute("""
                 UPDATE task_turns SET state=?,
                     request_id=CASE WHEN ?='interrupted' THEN request_id ELSE ? END,
-                    resume_session=CASE WHEN ?='interrupted' THEN resume_session END,
+                    resume_session=CASE WHEN ? IN ('interrupted', 'waiting_approval') THEN resume_session END,
+                    approved_id=CASE WHEN ?='interrupted' THEN approved_id END,
+                    approval_json=COALESCE(?, approval_json),
                     trace_id=COALESCE(?, trace_id), run_id=COALESCE(?, run_id), error=?,
                     delivery_session=CASE WHEN input_source IS NOT NULL AND ?!='interrupted' THEN ? END,
                     deliverables_json=? WHERE turn_id=?
-            """, (state, state, session.request_id, state, trace_id, run_id, error,
+            """, (state, state, session.request_id, state, state,
+                  json.dumps(approval, ensure_ascii=False) if approval else None, trace_id, run_id, error,
                   state, serialized, json.dumps(deliverables, ensure_ascii=False), turn_id))
 
     def cancel_waiting(self, task_id, session):

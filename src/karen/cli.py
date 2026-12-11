@@ -439,6 +439,8 @@ async def converse(
                     snapshot_deliveries=store.snapshot if store is not None else None,
                     recover_deliveries=store.recover_deliveries if store is not None else None,
                     link_run=store.link_run if store is not None else None,
+                    approved_call=store.approved_call if store is not None else None,
+                    execution_workflow=store.execution_workflow if store is not None else None,
                 )
 
             manager = (TaskManager(
@@ -458,19 +460,27 @@ async def converse(
 
                 store = WeixinStore(Path.home() / ".Karne" / "weixin", credentials)
                 resources.callback(store.close)
-                weixin_engine.register_tool(resources_guard.file_tool(prepare_file_tool(store)))
+                weixin_engine.register_tool(resources_guard.file_tool(
+                    prepare_file_tool(store), external_effects=True,
+                ))
                 http = await resources.enter_async_context(httpx.AsyncClient(trust_env=False))
                 try:
+                    weixin_task_store = task_store
+                    if not share_tasks_with_weixin:
+                        weixin_task_store = TaskStore(store.root / "tasks")
+                        resources.callback(weixin_task_store.close)
                     channel = WeixinChannel(
-                        agent=create_agent(weixin_engine, task_store if share_tasks_with_weixin else None),
+                        agent=create_agent(weixin_engine, weixin_task_store),
                         client=ILinkClient(http, token=credentials.token,
                                            base_url=credentials.base_url),
                         store=store, credentials=credentials, initial_session=session, observer=observer,
                         max_concurrent_tasks=max_concurrent_tasks, schedule_model=memory_model,
                         manager=manager if share_tasks_with_weixin else None,
+                        task_store=weixin_task_store if not share_tasks_with_weixin else None,
                     )
-                except TaskStorageError as exc:
-                    print(messages.WEIXIN_CHANNEL_FAILED.format(code=str(exc)), file=sys.stderr)
+                except (OSError, sqlite3.Error, TaskStorageError) as exc:
+                    code = str(exc) if isinstance(exc, TaskStorageError) else "TASK_STORAGE_UNAVAILABLE"
+                    print(messages.WEIXIN_CHANNEL_FAILED.format(code=code), file=sys.stderr)
                     return 1
                 print(messages.WEIXIN_STARTED, file=sys.stderr)
                 if not cli:
@@ -510,6 +520,9 @@ async def converse(
                     patch_stdout(raw=True) if interactive else nullcontext(),
                     observer.listen_stages(progress.update) if progress is not None else nullcontext(),
                 ):
+                    restored = manager.restore_interrupted()
+                    if restored and not json_output:
+                        print(messages.TASK_RECOVERY_QUEUED.format(count=restored), flush=True)
                     return await run_console(
                         manager, session,
                         read_input=partial(read_input, progress=progress) if progress is not None else read_input,

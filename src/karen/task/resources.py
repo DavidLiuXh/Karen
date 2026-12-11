@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from dynamic_graph.execution.errors import ToolCallError
@@ -21,13 +22,67 @@ class ExecutionResources:
         self._owners = {}
         self._waiting = {}
         self._calls = {}
-        self._managed = set()
+        self._file_roots = {}
+        self._external_effects = set()
+        self._independent_reads = set()
+        self._temporary_root = Path("/tmp").resolve(strict=True)
+
+    @staticmethod
+    def _file_target(root, data):
+        try:
+            target = (root / data["path"]).resolve()
+            if not target.is_relative_to(root) or target == root:
+                raise ValueError
+        except (KeyError, ValueError, TypeError, OSError, RuntimeError):
+            raise ToolCallError("RESOURCE_PATH_INVALID") from None
+        return target
+
+    def approval_input(self, tool, read_only, inputs):
+        """Describe protected calls using the same path boundary as file leases."""
+        target = None
+        root = self._file_roots.get(tool)
+        if root is not None:
+            target = self._file_target(root, inputs)
+            inputs = {**inputs, "path": str(target)}
+            if tool not in self._external_effects and target.is_relative_to(self._temporary_root):
+                return inputs, None
+        elif read_only and tool in self._independent_reads:
+            return inputs, None
+
+        summary = {}
+        for key, value in inputs.items():
+            if key == "path" and target is not None:
+                continue
+            if tool == "git.clone@1.0.0" and key == "url":
+                try:
+                    url = urlsplit(value)
+                    if (
+                        url.scheme == "https" and url.hostname and url.username is None
+                        and url.password is None and not url.query and not url.fragment
+                        and all(c.isprintable() and not c.isspace() for c in value)
+                    ):
+                        summary[key] = f"https://{url.netloc}{url.path}"
+                except ValueError:
+                    pass
+            if key in summary:
+                continue
+            if isinstance(value, str):
+                summary[key] = {"bytes": len(value.encode("utf-8", errors="replace"))}
+            elif isinstance(value, (dict, list)):
+                summary[key] = {"items": len(value)}
+            else:
+                summary[key] = value
+        return inputs, {
+            "target": str(target) if target is not None else None,
+            "parameter_summary": summary,
+        }
 
     @asynccontextmanager
     async def run(self, capabilities):
         owner = uuid4().hex
+        managed = self._file_roots.keys() | self._independent_reads
         exclusive = any(
-            c.kind in {"tool", "check"} and f"{c.name}@{c.version}" not in self._managed
+            c.kind in {"tool", "check"} and f"{c.name}@{c.version}" not in managed
             for c in capabilities
         )
         async with self._changed:
@@ -99,33 +154,40 @@ class ExecutionResources:
         """Declare an audited remote read that does not touch tracked local files."""
         if not definition.read_only:
             raise ValueError("Independent reads must be read-only")
-        self._managed.add(f"{definition.name}@{definition.version}")
+        self._independent_reads.add(f"{definition.name}@{definition.version}")
         return definition
 
-    def file_tool(self, definition, *, root="/tmp", write=False):
+    def file_tool(self, definition, *, root="/tmp", write=False, external_effects=False):
         """Wrap a known path-based handler; do not infer effects from model output."""
         root = Path(root).resolve(strict=True)
         original = definition.handler
-        self._managed.add(f"{definition.name}@{definition.version}")
+        key = f"{definition.name}@{definition.version}"
+        self._file_roots[key] = root
+        if external_effects:
+            self._external_effects.add(key)
 
         async def guarded(data, context):
             owner = self._current.get()
             if owner is None:
                 raise ToolCallError("RESOURCE_CONTEXT_REQUIRED")
-            try:
-                target = (root / data["path"]).resolve()
-                if not target.is_relative_to(root) or target == root:
-                    raise ValueError
-            except (ValueError, TypeError, OSError, RuntimeError):
-                raise ToolCallError("RESOURCE_PATH_INVALID") from None
-            path = str(target)
+            path = str(self._file_target(root, data))
+            bound_dispatch = getattr(context, "bound_dispatch", False)
+            if bound_dispatch and path != data["path"]:
+                raise ToolCallError("RESOURCE_PATH_CHANGED")
             await self._acquire(owner, path, write, context)
             lock = self._calls.setdefault(path, asyncio.Lock())
             async with lock:
                 if context.cancellation_token.cancelled:
                     raise asyncio.CancelledError
+
                 # Pass the canonical path checked by the coordinator to the real tool.
-                work = asyncio.create_task(original({**data, "path": path}, context))
+                async def invoke():
+                    bound_data = {**data, "path": path}
+                    if bound_dispatch and str(self._file_target(root, bound_data)) != path:
+                        raise ToolCallError("RESOURCE_PATH_CHANGED")
+                    return await original(bound_data, context)
+
+                work = asyncio.create_task(invoke())
                 try:
                     return await asyncio.shield(work)
                 except asyncio.CancelledError:

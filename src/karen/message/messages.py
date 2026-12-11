@@ -169,6 +169,18 @@ TASK_ROUTING_FAILED = "暂时无法判断这条消息属于哪个任务，已保
 TASK_FINISHED = "[{task_id}] 任务已结束。"
 TASK_CLOSED_LABEL = "已结束"
 TASK_HELP = "/finish ID：结束任务；/new 内容：新任务；/tasks：列表；/use ID：选中任务；/reply ID [内容]：回复或处理已中断的轮次；/cancel ID：取消；/schedule：定时任务；/workflow extract ID：从已完成任务提取流程；/exit：退出。未指定任务且有待回答问题时，请先选择任务。"
+TASK_APPROVAL_HELP = "用 /approve 审批编号 批准一次调用，用 /deny 审批编号 拒绝并结束当前轮次。"
+TASK_APPROVAL_USAGE = "请输入 {command} 审批编号。"
+TASK_APPROVAL_MISSING = "找不到可由当前渠道处理的待审批请求。可用 /tasks 查看任务。"
+TASK_APPROVAL_ACCEPTED = "已批准 [{approval_id}]，原任务将继续执行。"
+TASK_APPROVAL_DENIED = "已拒绝 [{approval_id}]，当前轮次已结束。"
+TASK_APPROVAL_WAITING = "该任务正在等待审批。用 /task {task_id} 查看操作和审批编号。"
+TASK_APPROVAL_REQUEST = (
+    "[{task_id}] 需要批准一次 {tool} 调用\n"
+    "\n{summary}\n\n"
+    "批准请发送 /approve {approval_id}\n"
+    "拒绝请发送 /deny {approval_id}"
+)
 WORKFLOW_MATCH_HELP = "启用可复用流程自动匹配（默认关闭）。"
 WORKFLOW_EXTRACT_USAGE = "用法：/workflow extract 任务ID"
 WORKFLOW_EXTRACT_NO_RUN = "该任务没有可用于抽取的已完成执行。"
@@ -199,6 +211,7 @@ TASK_DELIVERY_LIMIT = "部分文件超过单轮快照数量上限。"
 TASK_STORAGE_UNAVAILABLE = "任务存储不可用，请检查磁盘和是否已有另一 Karen CLI 在运行。"
 TASK_RESULT_NOT_SAVED = "本轮结果未能保存。已执行的外部操作可能生效，请核对后再决定是否重试。"
 TASK_RESULT_RUN_REFERENCE = "运行编号：{run_id}"
+TASK_RECOVERY_QUEUED = "已将 {count} 个中断任务加入恢复队列。其他任务可通过 /tasks 查看。"
 TASK_INTERRUPTED = "本轮执行中断。外部操作可能已经发生，请核对后再继续。"
 TASK_INTERRUPTED_QUEUED = "本轮在排队时中断。"
 TASK_REPLY_USAGE = "用法：/reply ID 内容。排队时中断的任务可用 /reply ID 重新入队。"
@@ -225,6 +238,7 @@ TASK_CONCURRENCY_HELP = "同时推进的任务数，默认 {count}；独立执�
 TASK_CONCURRENCY_INVALID = "--max-concurrent-tasks 必须为正整数"
 TASK_STATE_LABELS = {
     "queued": "排队中", "running": "处理中", "waiting": "等待回复",
+    "waiting_approval": "等待审批",
     "completed": "本轮完成", "failed": "本轮失败", "cancelled": "本轮取消",
     "interrupted": "本轮中断",
 }

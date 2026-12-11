@@ -25,7 +25,8 @@ from .instructions import FILE_DELIVERY_INSTRUCTION
 
 class WeixinChannel:
     def __init__(self, *, agent, client, store, credentials, initial_session, observer,
-                 max_concurrent_tasks=DEFAULT_MAX_CONCURRENT_TASKS, schedule_model=None, manager=None):
+                 max_concurrent_tasks=DEFAULT_MAX_CONCURRENT_TASKS, schedule_model=None,
+                 manager=None, task_store=None):
         self.agent, self.client, self.store = agent, client, store
         self.credentials, self.observer = credentials, observer
         self.shared_tasks = manager is not None
@@ -36,17 +37,28 @@ class WeixinChannel:
                              "file_delivery": FILE_DELIVERY_INSTRUCTION},
         })
 
-        self.manager = (manager if self.shared_tasks
-                        else TaskManager(agent, max_concurrent=max_concurrent_tasks, observer=observer))
-        self.events = (self.manager.attach_weixin(agent, credentials.account_id, credentials.owner_id)
-                       if self.shared_tasks else self.manager.events)
+        self.manager = (manager if self.shared_tasks else TaskManager(
+            agent, max_concurrent=max_concurrent_tasks, observer=observer, store=task_store,
+        ))
+        self.events = self.manager.events
+        if self.manager.store is not None:
+            self.events = self.manager.attach_weixin(
+                agent, credentials.account_id, credentials.owner_id,
+                source_lookup=store.input_by_id,
+            )
         self.interaction = TaskInteraction(self.manager, self.session, routing_agent=agent)
         self.schedules = (ScheduledTasks(
             root_dir=store.root / "schedules", manager=self.manager, session=self.session,
             model=schedule_model, submit=self.submit_scheduled,
         ) if schedule_model is not None else None)
         if not self.shared_tasks and self.session.questions:
-            restored = self.manager.restore_waiting(self.session)
+            restored = next((
+                task for task in self.manager.tasks.values()
+                if task.state == "waiting" and not task.closed
+                and self.manager.session_for(task).request_id == self.session.request_id
+            ), None)
+            if restored is None:
+                restored = self.manager.restore_waiting(self.session)
             self.interaction.focus = restored.task_id
 
     def queue_reminder(self, entry, text):
@@ -70,8 +82,10 @@ class WeixinChannel:
 
     async def run(self):
         recovered = self.store.recover(
-            self.session, settled=self.recover_settled if self.shared_tasks else None,
+            self.session, settled=self.recover_settled if self.manager.store is not None else None,
         )
+        if self.manager.store is not None:
+            self.manager.restore_interrupted(weixin=True)
         if self.schedules is not None:
             await self.schedules.start()
         with self.observer.span("weixin.channel"):
@@ -276,15 +290,20 @@ class WeixinChannel:
         # without running it again or borrowing the latest session from another turn.
         row = self.manager.settled_weixin_input(source)
         if row is None:
-            return False
+            return self.manager.resumable_weixin_input(source)
         entries = json.loads(row["deliverables_json"])
         answer = next(entry["text"] for entry in entries if entry["kind"] == "text")
         session = IntentSession.model_validate_json(row["delivery_session"])
-        files = self.store.files_for(row["run_id"]) if row["run_id"] and row["state"] != "cancelled" else ()
+        waiting_approval = row["state"] == "waiting_approval"
+        files = self.store.files_for(row["run_id"]) if (
+            row["run_id"] and row["state"] not in {"cancelled", "waiting_approval"}
+        ) else ()
         self.store.finish(
             source, session, self.result_text(source, row["task_id"], row["state"], answer),
             files=files, trace_id=row["trace_id"],
-            record=bool(row["run_id"] or (row["state"] == "completed" and session.reply)),
+            record=not waiting_approval and bool(
+                row["run_id"] or (row["state"] == "completed" and session.reply)
+            ),
         )
         return True
 
@@ -301,7 +320,7 @@ class WeixinChannel:
                 session = turn.session if turn is not None else self.manager.tasks[event.task_id].session
                 if self.manager.tasks[event.task_id].closed:
                     session = session.new_request()
-                if not self.shared_tasks:
+                if not self.shared_tasks and event.state != "waiting_approval":
                     self.session = session
                 files = ()
                 deliver_files = (event.state == "completed" or
@@ -311,7 +330,9 @@ class WeixinChannel:
                     files = self.store.files_for(turn.result.run_id)
                 self.store.finish(event.source, session, text, files=files,
                                   trace_id=turn.trace_id if turn else None,
-                                  record=bool(turn and (turn.response or turn.result)))
+                                  record=event.state != "waiting_approval" and bool(
+                                      turn and (turn.response or turn.result)
+                                  ))
                 self.event("processed", task_id=event.task_id, state=event.state,
                            attachments=len(files))
             finally:

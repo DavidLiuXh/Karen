@@ -6,10 +6,12 @@ import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from uuid import uuid4
 
 from dynamic_graph import CancellationToken, DynamicGraphEngine, ExecutionPolicy, RunResult
 from dynamic_graph.execution.errors import RunFailure
+from dynamic_graph.execution.privacy import redact_sensitive
 
 from .capabilities import all_capabilities_policy
 from .context import ContextEvent, ContextMemory, RecallQuery, RecallResult
@@ -52,6 +54,8 @@ class Karen:
         snapshot_deliveries=None,
         recover_deliveries=None,
         link_run=None,
+        approved_call=None,
+        execution_workflow=None,
     ):
         self.intent = intent
         self.engine = engine
@@ -62,6 +66,8 @@ class Karen:
         self.snapshot_deliveries = snapshot_deliveries
         self.recover_deliveries = recover_deliveries
         self.link_run = link_run
+        self.approved_call = approved_call
+        self.execution_workflow = execution_workflow
         self.schedule_reminder = None
         self.send_bound_weixin = None
 
@@ -632,13 +638,42 @@ class Karen:
         )
         return self._completed_turn(session, result, recalled, warnings, trace_id, deliveries, workflow)
 
+    def _approval_options(self, task_id, turn_id):
+        if self.approved_call is None:
+            return {}
+        if not task_id or not turn_id:
+            raise RunFailure("APPROVAL_TASK_REQUIRED", "Tool approval requires a durable task", phase="reception")
+        from dynamic_graph import ToolDispatch
+
+        def check(*, run_id, node_id, attempt, tool, read_only, inputs):
+            resolved, summary = self.resources.approval_input(tool, read_only, inputs)
+            if summary is not None:
+                binding = json.dumps(
+                    [task_id, turn_id, run_id, node_id, attempt, tool, inputs, resolved],
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                )
+                approval_id = sha256(binding.encode("utf-8")).hexdigest()[:32]
+                if not self.approved_call(turn_id, approval_id):
+                    return {
+                        "approval_id": approval_id, "tool": tool, "node_id": node_id,
+                        "summary": redact_sensitive(summary, self.engine.config.sensitive_values),
+                    }
+            return ToolDispatch(inputs=resolved)
+
+        return {"tool_approval": check}
+
     async def _run_goal(self, session, policy, cancellation_token, task_id, turn_id, trace_id, workflow):
         if policy is None:
             policy = all_capabilities_policy(self.engine)
-        recovery = {}
+        recovery = self._approval_options(task_id, turn_id)
         if self.link_run is not None and task_id and turn_id and callable(getattr(self.engine, "resume", None)):
             def link(run_id):
-                self.link_run(task_id, turn_id, run_id, session, trace_id)
+                workflow_ref = (
+                    {"workflow": (workflow.workflow_id, workflow.version)}
+                    if workflow is not None and workflow.status == "matched" and self.execution_workflow is not None
+                    else {}
+                )
+                self.link_run(task_id, turn_id, run_id, session, trace_id, **workflow_ref)
             recovery["on_run_started"] = link
         async with self.resources.run(self.engine.list_capabilities()):
             with self.observer.span("execution"):
@@ -659,12 +694,13 @@ class Karen:
                             cancellation_token=cancellation_token,
                             **recovery,
                         )
-                    self.workflows.record_outcome(
-                        workflow_id=workflow.workflow_id,
-                        version=workflow.version,
-                        result=result,
-                        request_id=session.request_id,
-                    )
+                    if result.execution_status != "AWAITING_APPROVAL":
+                        self.workflows.record_outcome(
+                            workflow_id=workflow.workflow_id,
+                            version=workflow.version,
+                            result=result,
+                            request_id=session.request_id,
+                        )
                 else:
                     result = await self.engine.run(
                         goal=session.goal, policy=policy, cancellation_token=cancellation_token,
@@ -685,13 +721,25 @@ class Karen:
                     result = await resume(
                         run_id=run_id, policy=all_capabilities_policy(self.engine),
                         cancellation_token=cancellation_token,
+                        **self._approval_options(task_id, turn_id),
                     )
                     deliveries = self._execution_result(result, task_id, turn_id)
-                turn = self._completed_turn(session, result, None, [], trace_id, deliveries, None)
+                workflow = self.execution_workflow(turn_id) if self.execution_workflow is not None else None
+                if workflow and self.workflows is not None and result.execution_status != "AWAITING_APPROVAL":
+                    workflow_id, version = workflow
+                    self.workflows.record_outcome(
+                        workflow_id=workflow_id, version=version, result=result, request_id=session.request_id,
+                    )
+                turn = self._completed_turn(
+                    session, result, None, [], trace_id, deliveries, None, matched_workflow=bool(workflow),
+                )
                 self.finish_memory_request(session)
                 return turn
 
     def _execution_result(self, result, task_id, turn_id):
+        if result.execution_status == "AWAITING_APPROVAL":
+            self.observer.emit("execution.waiting_approval", data={"run_id": result.run_id})
+            return ()
         self.observer.emit(
             "execution.result",
             status="ok"
@@ -713,7 +761,9 @@ class Karen:
             return self.snapshot_deliveries(task_id, turn_id, result)
         return ()
 
-    def _completed_turn(self, session, result, recalled, warnings, trace_id, deliveries, workflow):
+    def _completed_turn(self, session, result, recalled, warnings, trace_id, deliveries, workflow, *, matched_workflow=False):
+        if result.execution_status == "AWAITING_APPROVAL":
+            return TaskTurn(session, result, recalled, tuple(warnings), trace_id)
         public_result = result.model_dump(
             mode="json",
             include={
@@ -730,7 +780,7 @@ class Karen:
             },
         )
         self._capture(session, "task_result", public_result, warnings)
-        if self.workflows is not None and (workflow is None or workflow.status != "matched"):
+        if self.workflows is not None and not (matched_workflow or (workflow and workflow.status == "matched")):
             self.workflows.submit(
                 CompletedWorkflowRun(
                     text=next(

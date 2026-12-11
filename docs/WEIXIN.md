@@ -99,8 +99,9 @@ messages or delivering previous results; subsequent tasks run in arrival order.
 | Duplicate message / reconnect replay | Unique message ID prevents re-execution |
 | Received batch | Inbox and opaque polling cursor commit in one SQLite transaction |
 | Pending task at restart | Processed in order |
+| Pending approval at restart | Inspect it with `/task ID` and approve or deny the original request |
 | Completed task, unsent result at restart | Deliver the persisted result without rerunning the task |
-| Process dies while executing | Mark the outcome uncertain and notify the owner; never automatically redo potentially completed side effects |
+| Process dies while executing | Continue from an available checkpoint. Notify the owner if the outcome of a side effect is uncertain |
 | Network / HTTP 429 / HTTP 5xx during final text/file send | Retry the outbox entry with its original client ID, up to five attempts with bounded backoff |
 | Permanent send rejection / exhausted retries | Retain the failed entry; `/retry` requeues delivery using the new inbound context token |
 | Missing or expired credentials | Stop with a visible diagnostic; rebind explicitly |
@@ -120,8 +121,7 @@ deduplication for repeated `client_id`. A lost acknowledgement can produce a dup
 reply, but must never cause repeated task execution. Likewise, recovery cannot prove
 whether a side effect finished just before a crash. Delayed replies rely on Weixin
 accepting their context token; no unverified time window or unrestricted proactive
-push capability is assumed. Execution-time approval actions and unsolicited proactive
-notifications are outside this channel's current scope.
+push capability is assumed. Approval notices use the task's existing Weixin reply context.
 A successful send requires an HTTP success and a valid JSON object without a nonzero
 `ret` or `errcode`. Tencent's implementation also accepts a response that omits `ret`,
 including `{}`. This is server acceptance, not a read receipt from the owner.
@@ -171,6 +171,8 @@ Live QR scanning, message acceptance and real CDN delivery require the owner's p
 and must be verified separately from automated tests.
 
 
-## Concurrent tasks (first version)
+## Concurrent tasks and approvals
 
-Weixin now uses the shared task manager; the earlier single-task processing description is superseded by this section. Configure concurrent task advancement with `karen --wechat --max-concurrent-tasks 2`. Use `/new`, `/tasks`, `/use ID`, `/reply ID answer`, and `/cancel ID`. Task replies include their ID and are delivered through the triggering message’s own context token. Independent engine runs can overlap; run-scoped file leases coordinate conflicting paths, and unclassified tools use conservative serialization. Existing overwrite rules remain unchanged. The outbox still persists and retries delivery; the in-memory task set is not restored after restart. Only the existing last single-session clarification checkpoint remains. See [task management](TASK_MANAGER.md) for the complete boundaries.
+Configure concurrency with `karen --wechat --max-concurrent-tasks 2`. Use `/new` to start a task, `/tasks` to list tasks, `/task ID` to inspect a task, `/use ID` to select one, `/reply ID answer` to reply and `/cancel ID` to cancel a round. Weixin has its own task ledger unless explicitly shared with the CLI. Replies include the task ID and use the triggering message’s context token. The outbox persists and retries delivery.
+
+Local reads, writes, and execution with resolved targets inside `/tmp` proceed without approval. Local operations outside `/tmp` and calls with external side effects, including copying an attachment to Weixin storage, require approval. Use `/approve APPROVAL_ID` to allow the displayed call or `/deny APPROVAL_ID` to end that round. A pending request remains available through `/task ID` after restarting. Approval resumes the original execution checkpoint and Weixin uses the approving message’s context token for subsequent results. With task sharing enabled, only the bound account can approve a CLI task from Weixin. See [task management](TASK_MANAGER.md).

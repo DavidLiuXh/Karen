@@ -59,6 +59,7 @@ class TaskEvent:
     turn_id: str | None = None
     deliverables: tuple = ()
     blocked_node: str | None = None
+    approval: dict | None = None
 
 
 class TaskManager:
@@ -72,6 +73,7 @@ class TaskManager:
         self._weixin_events = None
         self._weixin_agent = None
         self._weixin_owner_key = None
+        self._weixin_source_lookup = None
         self._slots = asyncio.Semaphore(max_concurrent)
         self._closed = False
         self.store = store
@@ -83,7 +85,7 @@ class TaskManager:
                     restored_execution=row["state"] == "completed" and bool(row["run_id"]),
                 )
 
-    def attach_weixin(self, agent, account_id, owner_id):
+    def attach_weixin(self, agent, account_id, owner_id, *, source_lookup=None):
         """Share the task ledger only with one bound personal Weixin account."""
         if self.store is None or self._weixin_events is not None:
             raise ValueError("TASK_WEIXIN_ATTACH_INVALID")
@@ -91,6 +93,7 @@ class TaskManager:
         self.store.bind_weixin(owner_key)
         self._weixin_owner_key = owner_key
         self._weixin_agent = agent
+        self._weixin_source_lookup = source_lookup
         self._weixin_events = asyncio.Queue()
         return self._weixin_events
 
@@ -103,6 +106,19 @@ class TaskManager:
 
     def settled_weixin_input(self, source):
         return self.store.settled_input(self._weixin_source_key(source))
+
+    def resumable_weixin_input(self, source):
+        source_key = self._weixin_source_key(source)
+        if source_key is None:
+            return False
+        return any(
+            not task.closed and task.state in {"interrupted", "queued", "running"}
+            and (row := self.store.latest_turn(task.task_id)) is not None
+            and row["input_source"] == source_key
+            and row["source_row_id"] == source["id"]
+            and (not row["was_running"] or row["run_id"])
+            for task in self.tasks.values()
+        )
 
     def session_for(self, task):
         if task.session is None:
@@ -176,14 +192,71 @@ class TaskManager:
         except (OSError, sqlite3.Error) as exc:
             raise TaskStorageError("TASK_STORAGE_UNAVAILABLE") from exc
 
+    def restore_interrupted(self, *, weixin=False):
+        restored = 0
+        for task in tuple(self.tasks.values()):
+            if task.closed or task.state != "interrupted":
+                continue
+            row = self.latest_interruption(task.task_id)
+            if row is None or (row["was_running"] and not row["run_id"]):
+                continue
+            if bool(row["input_source"]) != weixin:
+                continue
+            source = None
+            if weixin:
+                if self._weixin_source_lookup is None or row["source_row_id"] is None:
+                    continue
+                source = self._weixin_source_lookup(row["source_row_id"])
+                if row["input_source"] != self._weixin_source_key(source):
+                    continue
+            self.submit(
+                row["text"], self.session_for(task), task_id=task.task_id,
+                received_at=datetime.fromisoformat(row["received_at"]),
+                requeue_turn_id=row["turn_id"], resume_run_id=row["run_id"], source=source,
+            )
+            restored += 1
+        return restored
+
+    def decide_approval(self, approval_id, *, approved, source=None):
+        if self.store is None or self._closed:
+            return False
+        if source == TODO_USER_INPUT:
+            source = None
+        if source is not None and self._weixin_source_key(source) is None:
+            return False
+        for task in self.tasks.values():
+            if task.closed or task.state != "waiting_approval" or task.save_failed:
+                continue
+            row = self.store.latest_turn(task.task_id)
+            if not row["approval_json"] or json.loads(row["approval_json"])["approval_id"] != approval_id:
+                continue
+            if approved:
+                self.submit(
+                    row["text"], self.session_for(task), task_id=task.task_id,
+                    received_at=datetime.fromisoformat(row["received_at"]), source=source,
+                    requeue_turn_id=row["turn_id"], resume_run_id=row["run_id"], approval_id=approval_id,
+                )
+            elif self.store.reject_approval(row["turn_id"], approval_id, messages.TASK_CANCELLED):
+                task.state = "cancelled"
+                self.session_for(task)
+                self._observe(task)
+            else:
+                return False
+            self.observer.emit("task.approval_decided", data={
+                "task_id": task.task_id, "turn_id": row["turn_id"], "approval_id": approval_id,
+                "approved": approved, "channel": "weixin" if source is not None else "cli",
+            })
+            return True
+        return False
+
     def submit(self, text, session, *, task_id=None, received_at=None, source=None, routing=None,
                requeue_turn_id=None, resume_run_id=None, bound_workflow_id=None, new_task_id=None,
-               allow_reminder=False):
+               allow_reminder=False, approval_id=None):
         if self._closed:
             raise ValueError("TASK_MANAGER_CLOSED")
         if not text.strip():
             raise ValueError("EMPTY_TASK_INPUT")
-        if sum(t.state == "queued" for t in self.tasks.values()) >= 32:
+        if requeue_turn_id is None and sum(t.state == "queued" for t in self.tasks.values()) >= 32:
             raise ValueError("TASK_QUEUE_FULL")
         if task_id is not None and new_task_id is not None:
             raise ValueError("CONFLICTING_TASK_IDS")
@@ -203,11 +276,13 @@ class TaskManager:
             if task.save_failed:
                 raise TaskStorageError("TASK_STORAGE_UNAVAILABLE")
             if (task.closed or task.state in {"queued", "running"}
+                    or (task.state == "waiting_approval" and approval_id is None)
                     or (task.runner is not None and not task.runner.done())):
                 raise ValueError("TASK_NOT_WAITING")
         channel_context = session.user_context
         session = self.session_for(task)
         source_key = self._weixin_source_key(source)
+        source_row_id = source["id"] if source_key is not None else None
         agent = self._weixin_agent if source_key is not None else self.agent
         if self._weixin_agent is not None:
             # Retain task identity and history, but not the old channel's delivery instructions.
@@ -224,7 +299,11 @@ class TaskManager:
                 if resume_run_id is not None:
                     session = self.store.execution_session(turn_id)
                     if self._weixin_agent is not None:
-                        if session.user_context.get("reply_channel") != channel_context.get("reply_channel"):
+                        row = self.store.latest_turn(task_id)
+                        if approval_id is not None or row["approved_id"] is not None:
+                            agent = (self._weixin_agent if session.user_context.get("reply_channel") == "weixin"
+                                     else self.agent)
+                        elif session.user_context.get("reply_channel") != channel_context.get("reply_channel"):
                             raise ValueError("TASK_RESUME_CHANNEL_MISMATCH")
                 elif task.state == "interrupted":
                     interrupted = []
@@ -244,11 +323,15 @@ class TaskManager:
                 if requeue_turn_id is None:
                     self.store.enqueue(
                         task_id, task.title, session, turn_id, text, received_at, task.turn_count + 1,
-                        **({'source_key': source_key} if source_key is not None else {}),
+                        **({"source_key": source_key, "source_row_id": source_row_id}
+                           if source_key is not None else {}),
                     )
                     task.turn_count += 1
                 else:
-                    self.store.requeue(task_id, requeue_turn_id, run_id=resume_run_id, source_key=source_key)
+                    self.store.requeue(
+                        task_id, requeue_turn_id, run_id=resume_run_id, source_key=source_key,
+                        source_row_id=source_row_id, approval_id=approval_id,
+                    )
             except (OSError, sqlite3.Error) as exc:
                 raise TaskStorageError("TASK_STORAGE_UNAVAILABLE") from exc
         self.tasks[task_id] = task
@@ -294,6 +377,7 @@ class TaskManager:
         *, capture_todo=False, allow_reminder=False,
     ):
         blocked_node = None
+        approval = None
         try:
             async with self._slots:
                 if self.store is not None:
@@ -324,13 +408,17 @@ class TaskManager:
                         task.state = "cancelled"
                 elif turn.result is not None:
                     task.state = (
-                        "completed"
+                        "waiting_approval"
+                        if turn.result.execution_status == "AWAITING_APPROVAL"
+                        else "completed"
                         if turn.result.execution_status == "COMPLETED"
                         and turn.result.output_complete
                         else "cancelled"
                         if turn.result.execution_status == "CANCELLED"
                         else "failed"
                     )
+                    if task.state == "waiting_approval":
+                        approval = turn.result.approval_requests[0]
                 else:
                     task.state = "completed" if turn.response is not None else "waiting"
         except asyncio.CancelledError:
@@ -345,7 +433,7 @@ class TaskManager:
             task.error = str(exc) if isinstance(exc, TaskStorageError) else getattr(exc, "code", type(exc).__name__)
         finally:
             event = TaskEvent(task.task_id, task.state, task.turn, task.error, source, turn_id,
-                              blocked_node=blocked_node)
+                              blocked_node=blocked_node, approval=approval)
             self._record_round(task, text, received_at, event, session)
 
     def _record_round(self, task, text, received_at, event, starting_session):
@@ -354,7 +442,9 @@ class TaskManager:
         turn = event.turn
         result = turn.result if turn is not None else None
         files = getattr(turn, "deliverables", ()) if turn is not None else ()
-        if event.state != "interrupted":
+        if event.state == "waiting_approval":
+            session = turn.session
+        elif event.state != "interrupted":
             session = turn.session if turn is not None else starting_session
             history_answer = answer
             if result is not None and result.artifacts:
@@ -379,6 +469,7 @@ class TaskManager:
                     trace_id=turn.trace_id if turn is not None else None,
                     run_id=result.run_id if result is not None else None, error=event.error,
                     deliverables=entries,
+                    **({"approval": event.approval} if event.approval is not None else {}),
                 )
             except (OSError, sqlite3.Error):
                 task.save_failed = True
@@ -390,7 +481,11 @@ class TaskManager:
         task.session = session
         if self.store is None:
             task.turn_count += 1
-        task.turns.append(TaskRound(event.turn_id, text, received_at, event))
+        round_record = TaskRound(event.turn_id, text, received_at, event)
+        if task.turns and task.turns[-1].turn_id == event.turn_id:
+            task.turns[-1] = round_record
+        else:
+            task.turns.append(round_record)
         self._observe(task)
         target = self._weixin_events if self._weixin_source_key(event.source) is not None else self.events
         target.put_nowait(event)
@@ -400,6 +495,10 @@ class TaskManager:
         if task.closed or task.state in {"completed", "failed", "cancelled", "interrupted"}:
             return
         self.session_for(task)
+        if task.state == "waiting_approval":
+            row = self.store.latest_turn(task_id)
+            self.decide_approval(json.loads(row["approval_json"])["approval_id"], approved=False)
+            return
         release_memory = finish_memory and (
             task.state == "waiting" or (task.state == "queued" and task.session.questions)
         )
@@ -431,7 +530,7 @@ class TaskManager:
         task = self.tasks[task_id]
         if task.save_failed:
             raise TaskStorageError("TASK_STORAGE_UNAVAILABLE")
-        if task.state in {"queued", "running"} or (task.runner and not task.runner.done()):
+        if task.state in {"queued", "running", "waiting_approval"} or (task.runner and not task.runner.done()):
             raise ValueError("TASK_NOT_WAITING")
         self.session_for(task)
         if self.store is not None:

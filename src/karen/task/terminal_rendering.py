@@ -71,7 +71,7 @@ class ReplyMarkdown(Markdown):
 
 READING_WIDTH = 100
 STATE_STYLES = {
-    "queued": "cyan", "running": "cyan", "waiting": "yellow",
+    "queued": "cyan", "running": "cyan", "waiting": "yellow", "waiting_approval": "yellow",
     "completed": "green", "failed": "red", "cancelled": "dim", "interrupted": "yellow",
 }
 

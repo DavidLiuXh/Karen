@@ -201,6 +201,9 @@ class WeixinStore:
                 self._enqueue_text(result.lastrowid, text)
         return self.db.execute("SELECT * FROM inbox WHERE id=?", (result.lastrowid,)).fetchone()
 
+    def input_by_id(self, row_id):
+        return self.db.execute("SELECT * FROM inbox WHERE id=?", (row_id,)).fetchone()
+
     def recover(self, initial, *, settled=None):
         # Execution cannot be made exactly-once across process death. Fail closed instead of replay.
         rows = self.db.execute("SELECT * FROM inbox WHERE status='running' ORDER BY id").fetchall()

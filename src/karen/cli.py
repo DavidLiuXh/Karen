@@ -49,6 +49,7 @@ from .proactive.service import ProactiveDiscovery
 from .schedule import ScheduledTasks
 from .task import DEFAULT_MAX_CONCURRENT_TASKS, TaskManager
 from .task.console import run_console
+from .task.desktop_notification import iterm_turn_sender
 from .task.resources import ExecutionResources
 from .task.storage import TaskStorageError, TaskStore
 from .task.exact_save import verify_exact_text_tool
@@ -529,6 +530,7 @@ async def converse(
                 and os.environ.get("TERM") != "dumb"
             )
             progress = TerminalProgress() if show_progress else None
+            terminal_turn_sender = iterm_turn_sender(sys.stdin, sys.stdout) if show_progress else None
 
             async def console():
                 with (
@@ -546,6 +548,7 @@ async def converse(
                         display=partial(display_response, use_glow=use_glow, notice=True),
                         display_reply=display_response,
                         desktop_turn_notifications=show_progress,
+                        terminal_turn_sender=terminal_turn_sender,
                         display_task=display_task_response if interactive and not json_output and os.environ.get("TERM") != "dumb" else None,
                         on_focus_changed=partial(update_terminal_focus, progress, manager) if progress is not None else None,
                         json_output=json_output,

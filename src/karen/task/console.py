@@ -15,6 +15,7 @@ async def run_console(
     manager, session, *, read_input, display, json_output=False, schedules=None,
     todos=None, discovery=None, on_task_accepted=None, on_task_finished=None, display_task=None,
     on_focus_changed=None, display_reply=None, desktop_turn_notifications=False,
+    terminal_turn_sender=None,
 ):
     interaction = TaskInteraction(manager, session, allow_reminders=schedules is not None)
     exit_code = 0
@@ -131,6 +132,8 @@ async def run_console(
                 return
             if task_id:
                 text = messages.TURN_DESKTOP_TASK.format(task_id=task_id, text=text)
+            if terminal_turn_sender is not None and terminal_turn_sender(text, messages.CLI_REPLY_TITLE):
+                return
             queue_desktop(text, messages.CLI_REPLY_TITLE, failure_event="task.desktop_notification_failed")
 
         if schedules is not None:

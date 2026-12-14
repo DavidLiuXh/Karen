@@ -116,3 +116,38 @@ async def test_json_console_does_not_send_turn_notifications(monkeypatch):
         manager, IntentSession(), read_input=read, display=lambda *a, **k: None,
         json_output=True, desktop_turn_notifications=True,
     ) == 0
+
+
+@pytest.mark.parametrize("written", [True, False])
+async def test_iterm_turn_routes_one_notice_or_falls_back(monkeypatch, written):
+    native = []
+    legacy = []
+    printed = []
+    manager = TaskManager(SimpleNamespace(record_response=lambda *a, **k: ()))
+    manager.events.put_nowait(TaskEvent(
+        task_id="1234abcd", turn_id="turn-id", state="completed",
+        turn=TaskTurn(IntentSession().model_copy(update={"reply": "正文只留在终端"})),
+    ))
+
+    def send(text, title):
+        native.append((text, title))
+        return written
+
+    async def notify(text, title):
+        legacy.append((text, title))
+        return True
+
+    async def read():
+        await manager.events.join()
+        raise EOFError
+
+    monkeypatch.setattr(console, "notify_desktop", notify)
+    assert await console.run_console(
+        manager, IntentSession(), read_input=read, display=printed.append,
+        desktop_turn_notifications=True, terminal_turn_sender=send,
+    ) == 0
+    assert any("正文只留在终端" in line for line in printed)
+    text, title = native[0]
+    assert len(native) == 1 and "本轮成功" in text and "1234abcd" in text
+    assert "正文" not in text and title == "Karen"
+    assert legacy == ([] if written else native)

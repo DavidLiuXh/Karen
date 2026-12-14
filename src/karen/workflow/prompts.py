@@ -56,6 +56,25 @@ or side effect. Do not merely request another explanation when the purpose promi
 execution result. No tools are executed; this is a static generalization check, not evidence
 of real execution. For a workflow with no parameters, use an empty parameters object."""
 
+VERIFY_REUSE_OUTCOME = """Assess only the supplied success criteria for this completed run.
+Return one verdict per supplied criterion ID. Judge the completed delivery against the objective and bound inputs. Support must cite exact pointers starting /evidence/.
+Report failed only for observed contradiction or failure. Use unknown when evidence is
+incomplete or the criterion requires unobserved properties, such as subjective layout
+or browser rendering. A read-back receipt proves the file checks stated in that
+receipt; launch_requested proves the browser request was issued. Truncated evidence
+supports only what it shows. The assistant's final text is not independent proof of
+tool actions or their results."""
+
+
+REVIEW_DAILY_SOURCE = """
+Review only the listed source criteria using the captured listing and parsed rows.
+Check for unsupported repo metadata and misleading summaries; the saved-file
+receipts are not evidence that the listing is complete or translations accurate.
+Do not infer browser rendering or layout from this view. Use only supplied exact
+/evidence/ pointers. Set needs_full_evidence=true only if the omitted evidence is
+necessary to decide a listed criterion; ordinary uncertainty remains unknown."""
+
+
 VERIFY = """Independently check this proposed parameterization against the original request,
 compiled graph and recorded evidence. The original source graph is checked by the
 deterministic compiler and is not repeated in this request.

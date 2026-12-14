@@ -82,3 +82,11 @@ uv run --env-file .env --no-sync python -m karen.evaluation run \
 - `KAREN_TEXT_FAST_PATH=on` is the default for Karen entry points. An explicit rewrite of the immediately preceding direct reply can reuse the ordinary response path and its visible context. Mixed requests and those requiring evidence, delivery, or actions use the normal task path. `shadow` logs candidates without switching the route; `off` disables the new admission rule. Approval and interruption continue on the original checkpoint; a missing approval link cannot create a new run.
 - `KAREN_DAILY_TRENDING_FAST_PATH=on` is also the default. The complete request “生成今天的 GitHub Trending 中文日榜 HTML，保存到 /tmp 并用浏览器打开” can bind a single compatible, enabled daily template already present in local storage. A new installation without that template, an ambiguous or stale template, incompatible permissions or timezone, and requests for other formats, scopes, or destinations use the ordinary path. The fixed graph validates the saved HTML before browser launch and never overwrites a same-named file. It does not bypass permissions, approvals, or checkpoints. Set `off` to disable or `shadow` to log matches only.
 - In offline frozen replays, the rewrite went from five model calls to two. On the main-based branch, the daily report went from six calls on the general path, or five with legacy template matching and model-generated HTML, to three on the directly bound route. In a checkout where the legacy matcher already uses the fixed renderer, that comparison is four to three. Simulated network and browser responses establish handoff correctness, not a live token, latency, or rendering benchmark.
+
+## GitHub Trending 日榜逐项验收
+
+仅匹配已审查的目标、成功标准、执行图和固定渲染探针。现有文件回读哈希、链接、写入与打开回执均验证后，比较同一次运行已提交的源快照与报告结构：本地日期、仓库及链接、条数、源顺序、语言和星数/Fork 数。只证明与记录的源快照一致，不证明抓取服务未用缓存，也不证明浏览器实际渲染或排版质量。
+
+一致且非抽查日：不请求后台模型。每周一抽查来源与文字，来源无法确定或不一致时，只复核涉源条件；先发来源、结构化结果和必要回执，保留旧的范围内回退。模板、目的、图指纹或交付证据不再符合时，沿用主分支原复核。此改动不改变请求或定时任务的前台图选择：只有实际记录使用固定渲染器且通过验收边界的图才有资格。未观察到的视觉条件保留 unknown，不能当作验收通过。可用 `KAREN_DAILY_DETERMINISTIC_ACCEPTANCE=off` 恢复旧路径。
+
+四次归档回放：三次可不调用模型，一次周抽查只剩一个条件；该样本的证据 JSON 约 22,865 → 9,730 字节（不含提示词）。四次同长度篡改均不走快速验收。回放使用隔离文件和已记录的提交回执，不是线上 token 实测或真实浏览器验收。

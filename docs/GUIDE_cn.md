@@ -290,6 +290,10 @@ uv run --env-file .env karen --wechat --timezone Asia/Shanghai --observe
 跨重启继续澄清、文件收发及投递重试。观测页面包含微信渠道事件。
 限制、恢复规则和真实账号验收步骤见[个人微信接入说明](WEIXIN_cn.md)。
 
+### 配置记忆精排
+
+精排默认不启用推理，输入数据预算默认 128 KiB（UTF-8 JSON 字节，不是 token）。启动时可用 `--rerank-thinking on` 为精排开启推理，并用 `--rerank-input-kib 96` 调整上限。也可用 `KAREN_MEMORY_RERANK_THINKING=on` 和 `KAREN_MEMORY_RERANK_INPUT_BYTES=131072`；命令行优先。其他模型和所有精排校验不变。
+
 ### 长上下文试用
 
 仅在意图请求的文本逐字重复且能净省至少 1 KiB 时，才用共享引用。设 `KAREN_INTENT_SHARED_TEXT=shadow` 只计量不改请求，设为 `off` 关闭。压缩请求的响应校验失败时，仍用原始输入走已有修复。

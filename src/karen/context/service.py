@@ -51,12 +51,13 @@ class ContextMemory:
         embeddings: Embeddings,
         rerank_model: ModelClient | None = None,
         observer: Observer | None = None,
+        rerank_input_bytes: int | None = None,
     ):
         self.root_dir = Path(root_dir).expanduser().absolute()
         self.model = model
         self.rerank_model = rerank_model if rerank_model is not None else model
         self.embeddings = embeddings
-        self.budgets = MemoryBudgets.from_env()
+        self.budgets = MemoryBudgets.from_env(rerank_input_bytes=rerank_input_bytes)
         self.observer = observer or Observer()
         self.storage = Storage(self.root_dir)
         self._queue = asyncio.Queue()

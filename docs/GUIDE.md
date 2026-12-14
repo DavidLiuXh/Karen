@@ -292,6 +292,10 @@ file attachments and delivery retries. The dashboard includes channel events.
 See [personal Weixin setup and recovery](WEIXIN.md) for limits, file delivery,
 durability guarantees and the live-account acceptance checklist.
 
+### Configure memory reranking
+
+Memory reranking defaults to thinking off and a 128 KiB input-data budget (UTF-8 JSON bytes, not tokens). Use `--rerank-thinking on` to enable thinking for reranking, and `--rerank-input-kib 96` to tune its limit. The matching environment settings are `KAREN_MEMORY_RERANK_THINKING=on` and `KAREN_MEMORY_RERANK_INPUT_BYTES=131072`; CLI flags take precedence. Other models and rerank validation are unchanged.
+
 ### Evaluate long-context changes
 
 Eligible intent requests now share only byte-identical repeated text when the wire representation saves at least 1 KiB. `KAREN_INTENT_SHARED_TEXT=shadow` measures the potential savings without changing requests, and `=off` disables it. Invalid packed responses retain the existing repair with original input.

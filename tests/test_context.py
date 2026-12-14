@@ -1887,7 +1887,7 @@ async def test_large_processing_payloads_do_not_remove_coarse_recall_candidates(
     await service.recall(query("远星和星海各持续多久"))
     ranking = [r for r in backend.requests if r.role == "memory_rerank"][-1]
     assert {m["request_id"] for m in ranking.input_data["memories"]} == {"远星", "星海"}
-    assert len(encode(ranking.input_data).encode()) <= 48 * 1024
+    assert len(encode(ranking.input_data).encode()) <= service.budgets.rerank_input_bytes
     assert all(m["sources"] and m["recorded_at"] for m in ranking.input_data["memories"])
 
 
@@ -2573,8 +2573,10 @@ async def test_time_collection_reaches_response_context_without_semantic_index(m
 
 
 @pytest.mark.parametrize("text_length", [450, 1800])
-async def test_rerank_accepts_larger_inputs_but_still_enforces_capacity(memory, text_length):
+async def test_rerank_accepts_larger_inputs_but_still_enforces_capacity(memory, text_length, monkeypatch):
     service, backend = memory
+    # Retain the 48 KiB boundary fixture now that real defaults are higher.
+    monkeypatch.setattr(service, "budgets", service.budgets.model_copy(update={"rerank_input_bytes": 48 * 1024}))
     for index in range(20):
         await service.flush(service.submit(event(
             f"Discussion {index}: " + "a" * text_length, request=f"discussion-{index}",
@@ -2582,7 +2584,7 @@ async def test_rerank_accepts_larger_inputs_but_still_enforces_capacity(memory, 
     result = await service.recall(query("Review our discussions"))
     request = [r for r in backend.requests if r.role == "memory_rerank"][-1]
     size = len(encode(request.input_data).encode())
-    assert 0 < size <= 48 * 1024
+    assert 0 < size <= service.budgets.rerank_input_bytes
     assert {ref for record in request.input_data["memories"] for ref in record["sources"]} == set(request.input_data["sources"])
     _, stored, _ = service.storage.snapshot()
     expanded = {**request.input_data, "memories": [
@@ -3071,3 +3073,44 @@ async def test_metadata_quote_recovery_preserves_evidence_boundary(memory, kind,
     )
     with pytest.raises(ValueError, match=code):
         await service._extractor.check_extraction(extraction, raw, {raw.event_id: raw})
+
+
+async def test_expanded_rerank_budget_keeps_key_candidate_at_tail(memory, monkeypatch):
+    """Same fused input: the larger byte budget avoids a pre-model drop."""
+    import time
+
+    from dynamic_graph.models.client import ModelResponse
+
+    from karen.context.contracts import QueryAnalysis
+    from karen.context.retrieval import Retriever
+
+    service, backend = memory
+    await service.flush(service.submit(event("我住在北京")))
+    _, stored, _ = service.storage.snapshot()
+    origin = next(record for record in stored.values() if record.layer == "m1")
+    given = {}
+    for index in range(28):
+        memory_id = f"record-{index:02d}"
+        narrative = f"条目{index} " + "记录仅用于内部参考，不是任何行动约束。" * 42
+        given[memory_id] = origin.model_copy(update={"memory_id": memory_id, "text": narrative})
+    wanted = list(given)[-1]
+    seen = []
+
+    async def rank(request):
+        ids = request.input_data["primary_ids"]
+        seen.append((set(ids), len(encode(request.input_data).encode())))
+        return ModelResponse({"ranking": [{"memory_id": mid, "relevance": "relevant"} for mid in ids]})
+
+    monkeypatch.setattr(backend, "generate", rank)
+    for maximum in (48, 128):
+        monkeypatch.setattr(service, "budgets", service.budgets.model_copy(
+            update={"rerank_input_bytes": maximum * 1024},
+        ))
+        await Retriever(service).rank({
+            "primary": list(given), "analysis": QueryAnalysis(search_text="核对最后一项"),
+            "degraded": [], "anchors": [], "bundles": {mid: [mid] for mid in given},
+            "memories": given, "query": query("核对最后一项"), "deadline": time.monotonic() + 10,
+        })
+    (old, old_size), (new, new_size) = seen
+    assert old_size <= 48 * 1024 < new_size <= 128 * 1024
+    assert wanted not in old and wanted in new and new == set(given)

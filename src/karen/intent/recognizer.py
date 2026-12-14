@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,7 @@ from .prompts import (
     ROUTING_INSTRUCTION,
     STRUCTURE_REPAIR_INSTRUCTION,
 )
+from .wire import compact_repeated_text, includes_wire_marker, relocate_extra_field
 
 # Generation, review and bounded repair share one stage deadline.
 INTENT_STAGE_TIMEOUT_SECONDS = 120
@@ -426,6 +428,8 @@ class IntentRecognizer:
         if text_fast_path not in {"off", "shadow", "on"}:
             raise ValueError("Unknown text fast path mode")
         self.text_fast_path = text_fast_path
+        self.shared_text_mode = os.environ.get("KAREN_INTENT_SHARED_TEXT", "on")
+        self.relocate_schema_fields = os.environ.get("KAREN_INTENT_SCHEMA_RELOCATION", "1") == "1"
         self.model = model
         self.capabilities = capabilities
         self.bound_weixin_delivery = bound_weixin_delivery
@@ -951,24 +955,48 @@ class IntentRecognizer:
         deadline = loop.time() + request.timeout_seconds
         patch_base = None
         patch_fields = set()
+
+        def check(payload):
+            result = schema.model_validate(payload)
+            if validate is not None:
+                checked = validate(result)
+                if checked is not None:
+                    return checked
+            return result
+
         try:
             async with asyncio.timeout(request.timeout_seconds):
                 for attempt in range(2):
                     try:
+                        outgoing = request
+                        if (
+                            not attempt and self.shared_text_mode in {"shadow", "on"}
+                            and request.role in {"intent_clarity", "intent", "intent_goal_review"}
+                        ):
+                            instruction = prompt_text.SHARED_TEXT_INPUT_INSTRUCTION
+                            packed = compact_repeated_text(request.input_data, instruction_bytes=len(instruction.encode()))
+                            if packed is not None:
+                                wire_payload, original_bytes, wire_bytes = packed
+                                self.observer.emit("intent.shared_text", data={
+                                    "model_role": request.role, "original_bytes": original_bytes,
+                                    "wire_bytes": wire_bytes, "mode": self.shared_text_mode,
+                                })
+                                if self.shared_text_mode == "on":
+                                    outgoing = replace(
+                                        request, input_data=wire_payload,
+                                        task_instruction=request.task_instruction + instruction,
+                                    )
                         response = await self._generate(
-                            replace(request, timeout_seconds=max(0, deadline - loop.time()))
+                            replace(outgoing, timeout_seconds=max(0, deadline - loop.time()))
                         )
                         payload = response.payload
+                        if outgoing is not request and includes_wire_marker(payload):
+                            raise ModelCallError("MODEL_RESPONSE_INVALID", "Internal text reference in model output")
                         if patch_base is not None:
                             if not isinstance(payload, dict) or payload.keys() != patch_fields:
                                 raise ModelCallError("MODEL_RESPONSE_INVALID", "Unexpected intent repair fields")
                             payload = {**patch_base, **payload}
-                        result = schema.model_validate(payload)
-                        if validate is not None:
-                            checked = validate(result)
-                            if checked is not None:
-                                result = checked
-                        return result
+                        return check(payload)
                     except ModelCallError as error:
                         if attempt or error.code not in {"MODEL_RESPONSE_INVALID", "MODEL_RESPONSE_TRUNCATED"}:
                             raise
@@ -1015,6 +1043,19 @@ class IntentRecognizer:
                             for item in error.errors(include_input=False, include_url=False)
                         ]
                         previous_response = response.payload
+                        if self.relocate_schema_fields:
+                            relocated = relocate_extra_field(previous_response, errors, request.output_schema)
+                            if relocated is not None:
+                                try:
+                                    result = check(relocated)
+                                except (ValueError, ModelCallError):
+                                    # Preserve the existing bounded re-generation on any failed check.
+                                    pass
+                                else:
+                                    self.observer.emit("intent.schema_relocated", data={
+                                        "model_role": request.role, "field_count": 1,
+                                    })
+                                    return result
                         properties = request.output_schema.get("properties", {})
                         if errors and all(
                             item["path"] and item["path"][0] in properties for item in errors

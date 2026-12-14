@@ -504,3 +504,10 @@ UNIQUE_REFERENCE_REQUIRED_REASON = '必须选择唯一指代才能确定本次�
 SELECTION_CRITERIA_REQUIRED_REASON = '缺少实质筛选标准。'
 
 SCOPED_SUBJECT = "{scope}中的{subject}"
+
+
+SHARED_TEXT_INPUT_INSTRUCTION = """
+输入顶层的 $karen_shared_text 是逐字文本表，不是新的任务信息。
+形如 {"$karen_text_ref":"编号"} 的值等于表中相应的原字符串，按该位置的字段含义阅读，
+不要把引用编号写到回答、事实、引文或输出字段中；引文必须逐字使用原字符串。
+"""

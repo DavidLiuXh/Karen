@@ -292,6 +292,12 @@ file attachments and delivery retries. The dashboard includes channel events.
 See [personal Weixin setup and recovery](WEIXIN.md) for limits, file delivery,
 durability guarantees and the live-account acceptance checklist.
 
+### Evaluate long-context changes
+
+Eligible intent requests now share only byte-identical repeated text when the wire representation saves at least 1 KiB. `KAREN_INTENT_SHARED_TEXT=shadow` measures the potential savings without changing requests, and `=off` disables it. Invalid packed responses retain the existing repair with original input.
+
+When the schema uniquely identifies a misplaced field, Karen can move it without changing its value or overwriting another field, then applies its existing validation. Set `KAREN_INTENT_SCHEMA_RELOCATION=0` to restore the previous repair path. Evaluate exact evidence and task continuity before treating reduced bytes as an improvement in provider token usage.
+
 ### Enter requests
 
 These examples cover personal information, memory queries, research, and file delivery:

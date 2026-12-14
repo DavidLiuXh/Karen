@@ -33,6 +33,7 @@ from rich.text import Text
 
 from .agent import Karen
 from .context import ContextMemory
+from .context.budgets import DEFAULT_RERANK_INPUT_KIB
 from .context.contracts import PersistenceError
 from .intent import IntentRecognizer, IntentSession
 from .message import messages
@@ -195,13 +196,14 @@ def display_task_response(event, text, *, title, deliveries, schedule=None):
     )
 
 
-def create_memory(model, *, rerank_model=None, observer=None) -> ContextMemory:
+def create_memory(model, *, rerank_model=None, observer=None, rerank_input_bytes=None) -> ContextMemory:
     return ContextMemory(
         root_dir=Path.home() / ".Karne" / "context",
         model=model,
         rerank_model=rerank_model,
         embeddings=memory_embeddings(),
         observer=observer,
+        rerank_input_bytes=rerank_input_bytes,
     )
 
 
@@ -359,6 +361,7 @@ async def converse(
     match_workflows: bool = False,
     proactive_todos: bool = False,
     proactive_discovery: bool = False, share_tasks_with_weixin: bool = False,
+    rerank_thinking: str | None = None, rerank_input_kib: int | None = None,
 ) -> int:
     try:
         session = IntentSession(timezone=timezone) if timezone is not None else IntentSession()
@@ -423,7 +426,13 @@ async def converse(
             print(messages.TAVILY_UNAVAILABLE)
         background_model = deepseek_client(thinking=False)
         memory_model = ObservedModel(background_model, observer)
-        memory = create_memory(memory_model, rerank_model=model, observer=observer)
+        # Only memory reranking changes model mode. All evidence checks and fallback remain.
+        use_rerank_thinking = (rerank_thinking or os.environ.get("KAREN_MEMORY_RERANK_THINKING")) == "on"
+        rerank_model = model if use_rerank_thinking else memory_model
+        memory = create_memory(
+            memory_model, rerank_model=rerank_model, observer=observer,
+            rerank_input_bytes=None if rerank_input_kib is None else rerank_input_kib * 1024,
+        )
         try:
             await memory.start()
         except (OSError, PersistenceError, RuntimeError):
@@ -623,6 +632,9 @@ def main() -> None:
     )
     parser.add_argument("--max-concurrent-tasks", type=int, default=DEFAULT_MAX_CONCURRENT_TASKS,
                         help=messages.TASK_CONCURRENCY_HELP.format(count=DEFAULT_MAX_CONCURRENT_TASKS))
+    parser.add_argument("--rerank-thinking", choices=("on", "off"), help=messages.RERANK_THINKING_HELP)
+    parser.add_argument("--rerank-input-kib", type=int, metavar="KIB",
+                        help=messages.RERANK_INPUT_HELP.format(count=DEFAULT_RERANK_INPUT_KIB))
     parser.add_argument("--match-workflows", action="store_true", help=messages.WORKFLOW_MATCH_HELP)
     parser.add_argument("--proactive-todos", action="store_true", help=messages.TODO_FLAG_HELP)
     parser.add_argument("--proactive-discovery", action="store_true", help=messages.PROACTIVE_FLAG_HELP)
@@ -630,6 +642,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.max_concurrent_tasks < 1:
         parser.error(messages.TASK_CONCURRENCY_INVALID)
+    if args.rerank_input_kib is not None and args.rerank_input_kib < 1:
+        parser.error(messages.RERANK_INPUT_INVALID)
     if args.observe is not None and not 1 <= args.observe <= 65535:
         parser.error(messages.CLI_INVALID_OBSERVE_PORT)
     if args.wechat_login and (args.wechat or args.cli or args.json or args.observe is not None):
@@ -661,6 +675,10 @@ def main() -> None:
             options["use_glow"] = False
         if args.max_concurrent_tasks != DEFAULT_MAX_CONCURRENT_TASKS:
             options["max_concurrent_tasks"] = args.max_concurrent_tasks
+        if args.rerank_thinking is not None:
+            options["rerank_thinking"] = args.rerank_thinking
+        if args.rerank_input_kib is not None:
+            options["rerank_input_kib"] = args.rerank_input_kib
         raise SystemExit(asyncio.run(converse(
             json_output=args.json, timezone=args.timezone, observe_port=args.observe, **options,
         )))

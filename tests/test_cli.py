@@ -268,8 +268,16 @@ async def test_without_observe_keeps_recording_without_starting_http_server(tmp_
                for p in (observer.root_dir / "traces").glob("*.jsonl"))
 
 
-async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(monkeypatch):
-    clients, memory_models, agents, rerank_models = [], [], [], []
+@pytest.mark.parametrize(("mode", "flag", "kib", "rerank_thinks"), [
+    (None, None, None, False), ("on", None, None, True), ("off", None, None, False),
+    ("invalid", None, None, False), ("on", "off", 96, False), ("off", "on", 160, True),
+])
+async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(monkeypatch, mode, flag, kib, rerank_thinks):
+    if mode is None:
+        monkeypatch.delenv("KAREN_MEMORY_RERANK_THINKING", raising=False)
+    else:
+        monkeypatch.setenv("KAREN_MEMORY_RERANK_THINKING", mode)
+    clients, memory_models, agents, rerank_models, rerank_budgets = [], [], [], [], []
 
     def client(*, thinking=True, reasoning_effort="low"):
         model = FakeModelClient()
@@ -280,6 +288,7 @@ async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(monkey
     def memory(model, **kwargs):
         memory_models.append(model)
         rerank_models.append(kwargs["rerank_model"])
+        rerank_budgets.append(kwargs["rerank_input_bytes"])
         return MemoryStub()
 
     actual_karen = cli.Karen
@@ -296,7 +305,8 @@ async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(monkey
     monkeypatch.setattr(cli, "create_memory", memory)
     monkeypatch.setattr(cli, "Karen", agent)
     monkeypatch.setattr(cli, "read_input", end_input)
-    assert await cli.converse() == 0
+    assert await cli.converse(rerank_thinking=flag, rerank_input_kib=kib) == 0
+    assert rerank_budgets == [None if kib is None else kib * 1024]
     assert len(clients) == 3
     assert agents[0].intent.model.client is clients[0]
     assert agents[0].intent.model.metadata["thinking"] is True
@@ -304,8 +314,10 @@ async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(monkey
     assert agents[0].engine.config.max_output_tokens == 32768
     assert agents[0].engine.models.planner.model.client is clients[1]
     assert clients[1].metadata["reasoning_effort"] == "medium"
-    assert rerank_models[0] is agents[0].intent.model
-    assert rerank_models[0].metadata["reasoning_effort"] == "low"
+    assert agents[0].engine.models.worker is agents[0].intent.model
+    assert rerank_models[0] is (agents[0].intent.model if rerank_thinks else memory_models[0])
+    assert rerank_models[0].metadata["thinking"] is rerank_thinks
+    assert rerank_models[0].metadata["reasoning_effort"] == ("low" if rerank_thinks else None)
     assert memory_models[0].metadata["thinking"] is False
 
 
@@ -1226,3 +1238,35 @@ asyncio.run(main())
         received += read_until(b'\n')
         assert json.dumps('已输入的文字').encode() in received
         assert wait_for_exit() == 0
+
+
+def test_rerank_cli_parameters_forwarded_and_validate_budget(monkeypatch, capsys):
+    received = []
+
+    async def run(**kwargs):
+        received.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "converse", run)
+    monkeypatch.setattr(sys, "argv", ["karen", "--rerank-thinking", "on", "--rerank-input-kib", "96"])
+    with pytest.raises(SystemExit) as outcome:
+        cli.main()
+    assert outcome.value.code == 0
+    assert received[0]["rerank_thinking"] == "on" and received[0]["rerank_input_kib"] == 96
+    monkeypatch.setattr(sys, "argv", ["karen", "--rerank-input-kib", "0"])
+    with pytest.raises(SystemExit) as outcome:
+        cli.main()
+    assert outcome.value.code == 2
+    assert "--rerank-input-kib" in capsys.readouterr().err
+
+
+def test_memory_budget_defaults_to_128_kib_with_cli_precedence(monkeypatch):
+    from karen.context.budgets import MemoryBudgets
+
+    monkeypatch.delenv("KAREN_MEMORY_RERANK_INPUT_BYTES", raising=False)
+    assert MemoryBudgets.from_env().rerank_input_bytes == 128 * 1024
+    monkeypatch.setenv("KAREN_MEMORY_RERANK_INPUT_BYTES", str(48 * 1024))
+    assert MemoryBudgets.from_env().rerank_input_bytes == 48 * 1024
+    budgets = MemoryBudgets.from_env(rerank_input_bytes=96 * 1024)
+    assert budgets.rerank_input_bytes == 96 * 1024
+    assert budgets.context_bytes == MemoryBudgets().context_bytes

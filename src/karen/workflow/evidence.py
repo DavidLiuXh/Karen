@@ -4,6 +4,8 @@ import hashlib
 
 from dynamic_graph.graph.schemas import canonical as encode
 
+from .contracts import CriterionEvidence
+
 
 def anchors(value):
     found = []
@@ -82,3 +84,59 @@ def project_artifacts(documents, outputs):
         used += size
         artifacts.append(bounded)
     return artifacts, {"omitted": omitted, "bytes": used, "projected": True}
+
+
+def browser_launch_acceptance(criteria, graph, evidence):
+    """Prove the exact write/read/launch criterion from a single committed tool chain."""
+    # An ID alone cannot establish that the criterion only asks for a launch request.
+    if not any(
+        c.id == "browser_launch" and c.description == "完成写入和回读后发出本地浏览器打开该文件的请求。"
+        for c in criteria
+    ):
+        return None
+
+    capabilities = ("file.write_text@1.0.0", "file.verify_html@1.0.0", "browser.open_local_page@1.0.0")
+    receipts = {}
+    for index, artifact in enumerate(evidence["artifacts"]):
+        capability = artifact.get("capability")
+        if capability not in capabilities:
+            continue
+        if capability in receipts or not isinstance(artifact.get("output"), dict):
+            return None
+        receipts[capability] = (index, artifact)
+    if receipts.keys() != set(capabilities):
+        return None
+
+    indexed = [receipts[capability] for capability in capabilities]
+    write, read, launch = [artifact["output"] for _, artifact in indexed]
+    path = write.get("path")
+    written = write.get("bytes_written")
+    verified = read.get("bytes_verified")
+    if (
+        not isinstance(path, str) or not path
+        or path != read.get("path") or path != launch.get("path")
+        or type(written) is not int or written <= 0 or type(verified) is not int or written != verified
+        or launch.get("launch_requested") is not True
+    ):
+        return None
+
+    nodes = {node.id: node for node in graph.nodes}
+    chain = [nodes.get(artifact.get("source_node")) for _, artifact in indexed]
+    if any(
+        node is None or node.kind != "tool" or node.capability.key != capability
+        for node, capability in zip(chain, capabilities, strict=True)
+    ):
+        return None
+    writer, reader, launcher = chain
+    if writer.id not in reader.depends_on or reader.id not in launcher.depends_on:
+        return None
+
+    return CriterionEvidence(
+        criterion_id="browser_launch", verdict="supported",
+        evidence=[
+            f"/evidence/artifacts/{indexed[0][0]}/output/path",
+            f"/evidence/artifacts/{indexed[1][0]}/output/bytes_verified",
+            f"/evidence/artifacts/{indexed[2][0]}/output/launch_requested",
+        ],
+        reason="Committed receipts for the same path prove write, read-back and launch request in that order.",
+    )

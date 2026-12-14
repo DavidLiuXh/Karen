@@ -13,6 +13,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from dynamic_graph import GoalSpec, GraphSpec, ModelRequest
+from dynamic_graph.execution.errors import ToolCallError
 from dynamic_graph.models.client import ModelCallError, expanded_output_budget
 from jsonschema import Draft202012Validator
 from jsonschema import ValidationError as JSONSchemaValidationError
@@ -21,6 +22,8 @@ from pydantic import ValidationError
 from ..observability import Observer
 from . import prompts
 from .contracts import (
+    CompactOutcomeAcceptance,
+    OutcomeAcceptance,
     CompletedWorkflowRun,
     Definition,
     Feedback,
@@ -30,7 +33,15 @@ from .contracts import (
     Verification,
     WorkflowResolution,
 )
-from .evidence import project_artifacts
+from .daily_acceptance import (
+    daily_source_review_evidence,
+    fetch_commit_timestamp,
+    plan_daily_review,
+    reviewed_daily_day,
+    reviewed_daily_renderer,
+)
+from .daily_proof import _read_saved_digest, compact_daily_evidence
+from .evidence import browser_launch_acceptance, project_artifacts
 from .fixed_daily import DAILY_WORKFLOW_NAME, fixed_daily_graph, is_daily_request
 from .storage import Storage, encode
 from .templates import (
@@ -38,6 +49,7 @@ from .templates import (
     instantiate,
     parameter_input_schema,
     parameterized_graph,
+    pointer,
 )
 
 
@@ -179,18 +191,63 @@ class ReusableWorkflows:
                 )
                 graph, evidence, _ = await self._io(self._load_run, run)
                 with self.observer.span("workflow.validation"):
-                    verification = await self._ask(
-                        "workflow_verify",
-                        prompts.VERIFY,
-                        {
-                            "goal": goal.model_dump(mode="json"),
-                            "graph": graph.document(),
-                            "evidence": evidence,
-                            "proposal": definition.proposal.model_dump(mode="json", by_alias=True),
-                        },
-                        Verification,
-                    )
-                    supported = acceptance_supported(goal, verification, evidence)
+                    verification = None
+                    review_evidence = evidence
+                    deterministic_ids = []
+                    receipt = browser_launch_acceptance(goal.success_criteria, graph, evidence)
+                    if receipt is not None:
+                        daily = await self._reviewed_daily_acceptance(goal, graph, evidence, result)
+                        if daily is not None:
+                            plan, compact = daily
+                            checks = [receipt, *plan.checks]
+                            deterministic_ids = [
+                                c.criterion_id for c in checks if c.verdict == "supported"
+                            ]
+                            pending = [c for c in goal.success_criteria if c.id in plan.pending_ids]
+                            self.observer.emit("workflow.daily_acceptance", data={
+                                "route": plan.route, "pending_count": len(pending),
+                                "source": plan.source_summary["source"],
+                                "source_reason": plan.source_summary.get("reason"),
+                                "captured_count": plan.source_summary.get("captured_count"),
+                                "reported_count": plan.source_summary.get("reported_count"),
+                            })
+                            review_evidence = compact
+                            if pending:
+                                source_view = daily_source_review_evidence(compact, plan.source_summary)
+                                focused = await self._review_daily_source(goal, pending, source_view)
+                                if focused is None:
+                                    # Preserve unknown visuals; broaden the evidence, not the criteria.
+                                    review_evidence = evidence
+                                    expected = {c.id for c in pending}
+                                    full = await self._ask(
+                                        "workflow_outcome_verify", prompts.VERIFY_REUSE_OUTCOME,
+                                        {
+                                            "goal": {
+                                                "objective": goal.objective, "inputs": goal.inputs,
+                                                "success_criteria": [c.model_dump(mode="json") for c in pending],
+                                            },
+                                            "evidence": review_evidence,
+                                        },
+                                        OutcomeAcceptance,
+                                    )
+                                    checks.extend(c for c in full.criteria if c.criterion_id in expected)
+                                else:
+                                    review_evidence = source_view
+                                    checks.extend(focused)
+                            verification = OutcomeAcceptance(criteria=checks)
+                    if verification is None:
+                        verification = await self._ask(
+                            "workflow_verify",
+                            prompts.VERIFY,
+                            {
+                                "goal": goal.model_dump(mode="json"),
+                                "graph": graph.document(),
+                                "evidence": evidence,
+                                "proposal": definition.proposal.model_dump(mode="json", by_alias=True),
+                            },
+                            Verification,
+                        )
+                    supported = acceptance_supported(goal, verification, review_evidence)
                     rejected = any(c.verdict == "failed" for c in verification.criteria)
                     payload["business_acceptance"] = (
                         "supported" if supported else "failed" if rejected else "unknown"
@@ -201,6 +258,7 @@ class ReusableWorkflows:
                         data={
                             "workflow_id": definition.workflow_id,
                             "phase": "reuse_acceptance",
+                            "deterministic_criteria": deterministic_ids,
                             "acceptance": verification,
                             "result": payload["business_acceptance"],
                         },
@@ -209,6 +267,69 @@ class ReusableWorkflows:
             await self._io(self.storage.outcome, payload)
             if payload["pause"]:
                 self.observer.emit("workflow.paused", data=payload)
+
+    async def _reviewed_daily_acceptance(self, goal, graph, evidence, result):
+        if os.environ.get("KAREN_DAILY_DETERMINISTIC_ACCEPTANCE", "on") != "on":
+            return None
+        try:
+            day = reviewed_daily_day(goal, graph)
+            if day is None:
+                return None
+            if not await reviewed_daily_renderer():
+                self.observer.emit("workflow.daily_acceptance", data={"route": "guard_fallback", "reason": "renderer_changed"})
+                return None
+
+            async def read_saved_digest(path, size):
+                return await self._io(_read_saved_digest, path, size)
+
+            compact = await compact_daily_evidence(goal, graph, evidence, read_saved_digest=read_saved_digest)
+            if compact is None:
+                self.observer.emit("workflow.daily_acceptance", data={"route": "guard_fallback", "reason": "readback_unproven"})
+                return None
+            stamp = await self._io(fetch_commit_timestamp, self.runs_dir / result.run_id, result)
+            return plan_daily_review(goal, day, compact, stamp), compact
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, TimeoutError, ToolCallError):
+            return None
+
+    async def _review_daily_source(self, goal, pending, evidence):
+        expected = {criterion.id for criterion in pending}
+        review_input = {
+            "goal": {
+                "objective": goal.objective,
+                "inputs": goal.inputs,
+                "success_criteria": [criterion.model_dump(mode="json") for criterion in pending],
+            },
+            "evidence": evidence,
+        }
+        try:
+            review = await self._ask(
+                "workflow_outcome_verify", prompts.VERIFY_REUSE_OUTCOME + prompts.REVIEW_DAILY_SOURCE,
+                review_input, CompactOutcomeAcceptance,
+            )
+            # An observed contradiction still uses the original acceptance route
+            # before a template can be paused; the focused check only narrows work.
+            if self._compact_review_valid(expected, review, evidence):
+                return review.criteria
+        except (ModelCallError, ValidationError, JSONSchemaValidationError, TimeoutError, ValueError):
+            pass
+        self.observer.emit("workflow.daily_acceptance", data={"route": "source_review_fallback"})
+        return None
+
+    @staticmethod
+    def _compact_review_valid(expected, result, evidence):
+        ids = [check.criterion_id for check in result.criteria]
+        if result.needs_full_evidence or len(ids) != len(expected) or set(ids) != expected:
+            return False
+        try:
+            for check in result.criteria:
+                if check.verdict == "failed" or (check.verdict == "supported" and not check.evidence):
+                    return False
+                for ref in check.evidence:
+                    if not ref.startswith("/evidence/") or pointer({"evidence": evidence}, ref) in (None, "", []):
+                        return False
+        except (KeyError, ValueError, TypeError, IndexError):
+            return False
+        return True
 
     def review_feedback(
         self,

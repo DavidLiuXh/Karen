@@ -257,6 +257,16 @@ class Verification(Contract):
     )
 
 
+class OutcomeAcceptance(Contract):
+    criteria: list[CriterionEvidence]
+
+
+class CompactOutcomeAcceptance(OutcomeAcceptance):
+    needs_full_evidence: bool = Field(
+        description="True only if the compact representation prevents this review, not for inherently unobserved facts."
+    )
+
+
 class Feedback(Contract):
     rejects_previous_result: bool
     evidence_quote: str

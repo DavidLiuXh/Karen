@@ -1052,3 +1052,76 @@ async def test_matching_off_still_allows_explicit_binding(tmp_path):
     assert turn.result.execution_status == "COMPLETED"
     assert turn.session.goal.context["workflow"] == {"id": workflow_id, "version": third.version}
     assert len(model.requests) == before
+
+
+@pytest.mark.parametrize("entrypoint", ["matched", "bound"])
+async def test_workflow_outcome_waits_for_approval_and_survives_restart(tmp_path, monkeypatch, entrypoint):
+    from karen.task import TaskInteraction, TaskManager
+    from karen.task.storage import TaskStore
+
+    workflows, engine, model, tool_calls, executor = await discover(tmp_path, side_effect=True)
+    definition, = workflows.storage.candidates("daily value")
+    outcome_calls = []
+    original_record = workflows.record_outcome
+
+    def record_outcome(**kwargs):
+        outcome_calls.append((kwargs["workflow_id"], kwargs["version"], kwargs["request_id"],
+                              kwargs["result"].run_id, kwargs["result"].execution_status))
+        original_record(**kwargs)
+
+    def unexpected_extract(*args, **kwargs):
+        pytest.fail("A matched workflow must not enqueue automatic extraction")
+
+    def open_runtime():
+        store = TaskStore(tmp_path / "tasks")
+        agent = Karen(intent=IntentRecognizer(FakeModelClient([])), engine=engine, workflows=workflows,
+                      link_run=store.link_run, approved_call=store.approved_call,
+                      execution_workflow=store.execution_workflow)
+        return store, TaskManager(agent, store=store)
+
+    monkeypatch.setattr(workflows, "record_outcome", record_outcome)
+    monkeypatch.setattr(workflows, "submit", unexpected_extract)
+    store, manager = open_runtime()
+    try:
+        incoming = request(engine)
+        if entrypoint == "bound":
+            manager.submit(incoming.text, IntentSession(timezone=incoming.timezone),
+                           received_at=incoming.received_at, bound_workflow_id=definition.workflow_id)
+        else:
+            routing = InputRouting(input_types=["task_request"], handling="assess",
+                                   task_relation="new", reason="Frozen routing")
+            manager.submit(incoming.text, IntentSession(timezone=incoming.timezone),
+                           received_at=incoming.received_at, routing=routing)
+        await manager.drain()
+        task, = manager.tasks.values()
+        assert task.state == "waiting_approval"
+        assert not outcome_calls
+        assert len(tool_calls) == 1  # Only the workflow's source run.
+        task_id = task.task_id
+        event = task.turns[-1].event
+        turn_id, run_id = event.turn_id, task.turn.result.run_id
+        request_id = task.turn.session.request_id
+        approval = event.approval["approval_id"]
+        await manager.close()
+        store.close()
+
+        store, manager = open_runtime()
+        ui = TaskInteraction(manager, IntentSession(timezone=incoming.timezone))
+        await ui.accept_input("/approve " + approval)
+        await manager.drain()
+        await workflows._queue.join()
+        assert list(manager.tasks) == [task_id]
+        task = manager.tasks[task_id]
+        assert task.state == "completed"
+        assert task.turns[-1].event.turn_id == turn_id
+        assert task.turn.result.run_id == run_id
+        assert task.turn.result.outputs == {"answer": "2026-10-25"}
+        assert len(store.history(task_id).fetchall()) == 1
+        assert tool_calls == [{"value": DAY}, {"value": "2026-10-25"}]
+        assert len(executor.requests) == 2  # Two workers, no planner on resume.
+        assert [r.role for r in model.requests].count("workflow_match") == (entrypoint == "matched")
+        assert outcome_calls == [(definition.workflow_id, definition.version, request_id, run_id, "COMPLETED")]
+    finally:
+        await manager.close()
+        store.close()
+        await workflows.close()

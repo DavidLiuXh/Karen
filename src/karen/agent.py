@@ -750,13 +750,7 @@ class Karen:
                             cancellation_token=cancellation_token,
                             **recovery,
                         )
-                    if result.execution_status != "AWAITING_APPROVAL":
-                        self.workflows.record_outcome(
-                            workflow_id=workflow.workflow_id,
-                            version=workflow.version,
-                            result=result,
-                            request_id=session.request_id,
-                        )
+                    self._record_workflow_outcome(session, result, (workflow.workflow_id, workflow.version))
                 elif graph_spec is not None:
                     result = await self.engine.run_graph(
                         goal=session.goal, graph_spec=graph_spec, policy=policy,
@@ -788,11 +782,7 @@ class Karen:
                     )
                     deliveries = self._execution_result(result, task_id, turn_id)
                 workflow = self.execution_workflow(turn_id) if self.execution_workflow is not None else None
-                if workflow and self.workflows is not None and result.execution_status != "AWAITING_APPROVAL":
-                    workflow_id, version = workflow
-                    self.workflows.record_outcome(
-                        workflow_id=workflow_id, version=version, result=result, request_id=session.request_id,
-                    )
+                self._record_workflow_outcome(session, result, workflow)
                 turn = self._completed_turn(
                     session, result, None, [], trace_id, deliveries, None, matched_workflow=bool(workflow),
                     allow_workflow_extract=not exact_save,
@@ -824,6 +814,16 @@ class Karen:
         if self.snapshot_deliveries is not None and task_id and turn_id:
             return self.snapshot_deliveries(task_id, turn_id, result)
         return ()
+
+    def _record_workflow_outcome(
+        self, session: IntentSession, result: RunResult, workflow: tuple[str, int] | list[str | int] | None,
+    ) -> None:
+        if not workflow or self.workflows is None or result.execution_status == "AWAITING_APPROVAL":
+            return
+        workflow_id, version = workflow
+        self.workflows.record_outcome(
+            workflow_id=workflow_id, version=version, result=result, request_id=session.request_id,
+        )
 
     def _completed_turn(
         self, session, result, recalled, warnings, trace_id, deliveries, workflow=None, *,

@@ -273,6 +273,8 @@ Interactive sessions reuse the task acceptance notice as the live progress line 
 
 In an interactive macOS terminal, Karen posts a system notification when a turn succeeds, fails, needs approval, or needs clarification. Only the outcome and optional task ID appear in the notification. Weixin, redirected output and JSON do not trigger these turn notifications. Scheduled reminders keep their existing behavior.
 
+Karen uses iTerm2 to deliver turn notifications by default when running **directly in a local iTerm2 session**. In **Settings → Profiles → Terminal**, enable **Notification Center alerts**. In **Filter Alerts**, allow terminal-generated alerts and enable **Suppress alerts from active session**. Also allow iTerm2 notifications in macOS. The focused Karen tab or pane stays quiet; when you look away, clicking an iTerm2 notification returns you to its source session. Other terminals, SSH, tmux, and screen keep the original path. To restore the original path, prefix the usual launch command with `KAREN_ITERM_TURN_NOTIFICATIONS=0` and relaunch.
+
 The interactive terminal prefers the optional `glow` executable on PATH. Use `--no-glow` to select Rich. Missing or failed Glow rendering also falls back to Rich. Replies containing Markdown lists use Rich for colored markers and aligned continuation lines. With `NO_COLOR`, Rich preserves the alignment and omits marker colors. The terminal displays date and time together, for example `2026-11-13T10:09`.
 
 Rich highlights existing conclusion, evidence, risk, and limitation labels. Multi-section conclusions use a border when the terminal is wide enough. Short replies and narrow terminals use inline labels.

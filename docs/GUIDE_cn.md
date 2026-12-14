@@ -273,6 +273,8 @@ uv run --env-file .env karen --observe
 
 在 macOS 交互终端中，本轮成功、失败、等待审核或需要澄清时会发出系统通知。通知只显示状态和可用的任务编号，正文和审核详情留在终端。微信、JSON 输出和重定向不触发本轮通知；定时提醒保持原行为。
 
+在本机 iTerm2 **直接启动** Karen 时，默认由 iTerm2 发送本轮通知。先在该配置的 **Settings → Profiles → Terminal** 中启用 **Notification Center alerts**，在 **Filter Alerts** 中允许终端发出的通知，并勾选 **Suppress alerts from active session**。再确认 macOS 允许 iTerm2 发通知。此时，当前 Karen 标签页或分屏有键盘焦点时不弹通知；切到别处后，点 iTerm2 通知可返回来源会话。其他终端及 SSH、tmux、screen 仍走原通知；如需恢复原通知方式，在原启动命令前加 `KAREN_ITERM_TURN_NOTIFICATIONS=0` 后重启 Karen。
+
 交互终端默认优先使用 PATH 中的可选工具 `glow`。用 `--no-glow` 可切换到 Rich。未安装 Glow 或渲染失败时也会回退到 Rich。包含列表的回复使用 Rich，编号和项目符号有强调色，折行对齐条目正文。设置 `NO_COLOR` 时，Rich 保留缩进并省去编号颜色。终端把日期和时间连在一起显示，例如 `2026-11-13T10:09`。
 
 Rich 突出回答中已有的结论、依据、风险和限制标签。多段回答的结论在较宽的终端中使用边框，简短回复和窄终端使用行内标签。

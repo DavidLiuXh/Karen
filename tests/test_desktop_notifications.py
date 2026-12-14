@@ -75,3 +75,50 @@ async def test_macos_notification_passes_user_text_as_an_argument(monkeypatch):
     monkeypatch.setattr(desktop_notification, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(desktop_notification.asyncio, "create_subprocess_exec", spawn)
     assert await desktop_notification.notify_desktop('引号 " 和换行\n保持原样', "Karen") is True
+
+
+def test_iterm_rich_notice_is_written_only_to_the_shared_tty(monkeypatch):
+    import os
+    import pty
+    from base64 import b64encode
+
+    monkeypatch.setattr(desktop_notification, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.delenv("KAREN_ITERM_TURN_NOTIFICATIONS", raising=False)
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    monkeypatch.setenv("ITERM_SESSION_ID", "local-fixture")
+    for name in ("TMUX", "STY", "SSH_CONNECTION", "SSH_TTY"):
+        monkeypatch.delenv(name, raising=False)
+
+    master, slave = pty.openpty()
+    other_master, other_slave = pty.openpty()
+    try:
+        stream = SimpleNamespace(fileno=lambda: slave)
+        other = SimpleNamespace(fileno=lambda: other_slave)
+        assert desktop_notification.iterm_turn_sender(stream, other) is None
+
+        for name in ("TMUX", "STY", "SSH_CONNECTION", "SSH_TTY"):
+            with monkeypatch.context() as env:
+                env.setenv(name, "nested")
+                assert desktop_notification.iterm_turn_sender(stream, stream) is None
+
+        with monkeypatch.context() as env:
+            env.setenv("KAREN_ITERM_TURN_NOTIFICATIONS", "0")
+            assert desktop_notification.iterm_turn_sender(stream, stream) is None
+        with monkeypatch.context() as env:
+            env.setenv("KAREN_ITERM_TURN_NOTIFICATIONS", "1")
+            assert desktop_notification.iterm_turn_sender(stream, stream) is not None
+        with monkeypatch.context() as env:
+            env.setenv("TERM_PROGRAM", "Apple_Terminal")
+            assert desktop_notification.iterm_turn_sender(stream, stream) is None
+
+        send = desktop_notification.iterm_turn_sender(stream, stream)
+        assert send("x" * 1024, "Karen") is False
+        text = "本轮需要审核;image=/tmp/fixture\x1b\\\n"
+        assert send(text, "Karen") is True
+        os.set_blocking(master, False)
+        assert os.read(master, 2048) == (
+            b"\x1b]1337;Notification=title=S2FyZW4=;message=" + b64encode(text.encode()) + b"\x1b\\"
+        )
+    finally:
+        for fd in (master, slave, other_master, other_slave):
+            os.close(fd)

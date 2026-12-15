@@ -5,9 +5,10 @@ import json
 import os
 import re
 from dataclasses import replace
+from inspect import signature
 
 from dynamic_graph.execution.privacy import REDACTED
-from dynamic_graph.graph.schemas import SchemaError, compatible, strict_loads, validate_value
+from dynamic_graph.graph.schemas import SchemaError, compatible, pointer_schema, strict_loads, validate_value
 from dynamic_graph.graph.spec import Binding
 from dynamic_graph.models.adapters import LangChainModelClient
 from dynamic_graph.models.client import ModelCallError, ModelResponse
@@ -16,6 +17,14 @@ from langchain_ollama import OllamaEmbeddings
 from pydantic import TypeAdapter
 
 from ..prompt.prompts import RESPONSE_INSTRUCTION
+from ..tools.output_contracts import prefer_count_contracts
+from .evidence_handoff import SOURCE_GUIDANCE, has_wire_reference, pack_evidence_handoff
+from .planner_schemas import (
+    SCHEMA_WIRE_INSTRUCTION,
+    compact_planner_instruction,
+    expand_planner_schemas,
+    planner_wire_schema,
+)
 from .prompts import (
     FINAL_DELIVERY_PLANNING,
     LOCAL_EDIT_PLANNING,
@@ -32,7 +41,7 @@ DEFAULT_OUTPUT_TOKEN_LIMIT = 32768
 class DeepSeekModelClient(LangChainModelClient):
     def __init__(
         self, *, model: str = "deepseek-flash", mode: str = "json_mode",
-        thinking=True, reasoning_effort="low",
+        thinking=True, reasoning_effort="low", cache_research_page_prefix=False,
     ):
         settings = (
             {"extra_body": {"thinking": {"type": "enabled"}}, "reasoning_effort": reasoning_effort}
@@ -40,9 +49,14 @@ class DeepSeekModelClient(LangChainModelClient):
             else {"temperature": 0, "extra_body": {"thinking": {"type": "disabled"}}}
         )
         chat = ChatDeepSeek(model=model, max_retries=0, **settings)
+        adapter_options = {}
+        if cache_research_page_prefix and "cache_research_page_prefix" in signature(
+            LangChainModelClient.__init__
+        ).parameters:
+            adapter_options["cache_research_page_prefix"] = True
         super().__init__(
             chat_model=chat, model=model, mode=mode, allow_json_mode=mode == "json_mode",
-            max_output_tokens=DEFAULT_OUTPUT_TOKEN_LIMIT,
+            max_output_tokens=DEFAULT_OUTPUT_TOKEN_LIMIT, **adapter_options,
         )
         self.output_token_limit_source = "default"
         self.thinking = thinking
@@ -99,11 +113,67 @@ def _recover_json_object(raw):
 
 
 def deepseek_client(
-    *, model: str = "deepseek-flash", mode: str = "json_mode", thinking=True, reasoning_effort="low"
+    *, model: str = "deepseek-flash", mode: str = "json_mode", thinking=True,
+    reasoning_effort="low", cache_research_page_prefix=False,
 ) -> DeepSeekModelClient:
     return DeepSeekModelClient(
-        model=model, mode=mode, thinking=thinking, reasoning_effort=reasoning_effort
+        model=model, mode=mode, thinking=thinking, reasoning_effort=reasoning_effort,
+        cache_research_page_prefix=cache_research_page_prefix,
     )
+
+
+
+WORKER_SCHEMA_RULE = (
+    "Where the schema forbids extra fields, use only declared keys, including in nested "
+    "objects; put useful qualifications in the closest declared field instead of adding keys."
+)
+
+
+class KarenWorkerModel:
+    """Keep provider selection and output validation unchanged."""
+
+    def __init__(self, model, *, pack_final_evidence=False):
+        self.model = model
+        self.pack_final_evidence = pack_final_evidence
+
+    @property
+    def metadata(self):
+        return getattr(self.model, "metadata", {})
+
+    async def generate(self, request):
+        if request.role != "worker":
+            return await self.model.generate(request)
+        request = replace(
+            request,
+            system_instruction=f"{request.system_instruction}\n{WORKER_SCHEMA_RULE}",
+        )
+        props = request.output_schema.get("properties", {})
+        packed = None
+        if (
+            self.pack_final_evidence and getattr(request, "direct_delivery", False)
+            and getattr(request, "node_attempt", 1) == 1 and getattr(request, "node_can_retry", False)
+            and isinstance(props, dict) and set(props) == {"answer", "evidence", "limitations"}
+        ):
+            packed = pack_evidence_handoff(request.input_data)
+        if packed is None:
+            return await self.model.generate(request)
+        response = await self.model.generate(replace(
+            request, input_data=packed.data,
+            system_instruction=f"{request.system_instruction}\n{SOURCE_GUIDANCE}",
+        ))
+        if has_wire_reference(response.payload):
+            # The engine already handles model failures, budgets, and retries.
+            # On retry the same node receives its full original input.
+            raise ModelCallError(
+                "MODEL_RESPONSE_INVALID", "Use original source URLs, not temporary references",
+                retryable=True, usage=response.usage, provider_request_id=response.provider_request_id,
+            )
+        return replace(response, response_metadata={
+            **response.response_metadata,
+            "evidence_handoff": "shared_source_metadata",
+            "evidence_handoff_bytes_before": packed.bytes_before,
+            "evidence_handoff_bytes_after": packed.bytes_after,
+        })
 
 
 class KarenPlannerModel:
@@ -197,10 +267,19 @@ class KarenPlannerModel:
             request,
             system_instruction=(request.system_instruction + self.web_tool_selection + followup + FINAL_DELIVERY_PLANNING
                                 + LOCAL_EDIT_PLANNING),
-            input_data=ordered_data,
+            input_data=prefer_count_contracts(ordered_data),
         )
         scope = _binding_repair_scope(data.get("repair"))
         if scope is None:
+            wire = planner_wire_schema(request.output_schema)
+            if wire is not request.output_schema:
+                backend_request = replace(
+                    backend_request, output_schema=wire,
+                    system_instruction=compact_planner_instruction(backend_request.system_instruction),
+                    task_instruction=(
+                        compact_planner_instruction(request.task_instruction) + SCHEMA_WIRE_INSTRUCTION
+                    ),
+                )
             response = await self.model.generate(backend_request)
         else:
             previous, index = scope
@@ -254,6 +333,15 @@ class KarenPlannerModel:
         graph = payload.get("graph") if isinstance(payload, dict) else None
         if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
             return response
+
+        try:
+            graph = expand_planner_schemas(graph)
+        except ValueError as error:
+            raise ModelCallError(
+                "MODEL_RESPONSE_INVALID", str(error), retryable=True,
+                usage=response.usage, provider_request_id=response.provider_request_id,
+                raw_response=json.dumps(payload, ensure_ascii=False),
+            ) from error
 
         # The catalog owns capability contracts. The engine still validates
         # authorization, bindings, writes, and the rest of the candidate graph.
@@ -361,18 +449,61 @@ def _repair_data_contracts(graph, nodes, registered):
                 or not isinstance(initial, dict) or "literal" not in initial):
             continue
         index, pointer = sources[0]
-        if index not in registered or pointer != "":
+        writer = nodes[index]
+        if index not in registered and writer.get("kind") != "llm":
             continue
-        source = nodes[index]["output_schema"]
+        if not isinstance(pointer, str) or "output_schema" not in writer:
+            continue
+        whole_registered_output = index in registered and pointer == ""
         try:
-            if not compatible(source, field["value_schema"]):
+            # The writer already enforces this schema. In particular, carry a
+            # declared bound through state without changing any binding or
+            # asking the model to rewrite the graph. A missing field, an
+            # incompatible declared state contract, or initial value all defer
+            # to the regular engine validator and repair path.
+            source = (
+                writer["output_schema"] if pointer == ""
+                else pointer_schema(writer["output_schema"], pointer)
+            )
+            if not (
+                compatible(source, field["value_schema"])
+                and (whole_registered_output or compatible(source, field["update_schema"]))
+            ):
                 continue
             validate_value(source, initial["literal"])
         except (SchemaError, ValueError, KeyError, TypeError):
             continue
-        # The initial value and the only writer both satisfy the registered contract.
+        # Preserve the existing whole-tool passthrough normalization. New
+        # inheritance applies only when both declared state contracts accept
+        # the source and it proves an otherwise unproven downstream binding.
+        if not whole_registered_output and not _resolves_state_binding(
+            nodes, name, field["value_schema"], source
+        ):
+            continue
         field["value_schema"] = field["update_schema"] = source
     return repaired
+
+
+def _resolves_state_binding(nodes, field_name, previous, producer):
+    for reader in nodes:
+        if not isinstance(reader, dict) or not isinstance(reader.get("input_bindings"), dict):
+            continue
+        for name, binding in reader["input_bindings"].items():
+            if (
+                not isinstance(binding, dict) or binding.get("source") != "state"
+                or binding.get("field") != field_name
+            ):
+                continue
+            try:
+                token = name.replace("~", "~0").replace("/", "~1")
+                target = pointer_schema(reader["input_schema"], f"/{token}")
+                narrowed = pointer_schema(producer, binding["pointer"])
+                broad = pointer_schema(previous, binding["pointer"])
+                if compatible(narrowed, target) and not compatible(broad, target):
+                    return True
+            except (SchemaError, ValueError, KeyError, TypeError):
+                continue
+    return False
 
 
 async def configure_execution_output_limits(planner, worker) -> int:

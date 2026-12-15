@@ -272,15 +272,27 @@ async def test_without_observe_keeps_recording_without_starting_http_server(tmp_
     (None, None, None, False), ("on", None, None, True), ("off", None, None, False),
     ("invalid", None, None, False), ("on", "off", 96, False), ("off", "on", 160, True),
 ])
-async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(monkeypatch, mode, flag, kib, rerank_thinks):
+@pytest.mark.parametrize(("cache_mode", "cache_enabled"), [(None, True), ("off", False)])
+async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(
+    monkeypatch, mode, flag, kib, rerank_thinks, cache_mode, cache_enabled,
+):
+    if cache_mode is None:
+        monkeypatch.delenv("KAREN_RESEARCH_PAGE_PREFIX_CACHE", raising=False)
+    else:
+        monkeypatch.setenv("KAREN_RESEARCH_PAGE_PREFIX_CACHE", cache_mode)
     if mode is None:
         monkeypatch.delenv("KAREN_MEMORY_RERANK_THINKING", raising=False)
     else:
         monkeypatch.setenv("KAREN_MEMORY_RERANK_THINKING", mode)
+    if cache_mode is None:
+        monkeypatch.delenv("KAREN_FINAL_EVIDENCE_HANDOFF", raising=False)
+    else:
+        monkeypatch.setenv("KAREN_FINAL_EVIDENCE_HANDOFF", cache_mode)
     clients, memory_models, agents, rerank_models, rerank_budgets = [], [], [], [], []
 
-    def client(*, thinking=True, reasoning_effort="low"):
+    def client(*, thinking=True, reasoning_effort="low", cache_research_page_prefix=False):
         model = FakeModelClient()
+        model.cache_research_page_prefix = cache_research_page_prefix
         model.metadata = {"thinking": thinking, "reasoning_effort": reasoning_effort if thinking else None}
         clients.append(model)
         return model
@@ -308,13 +320,16 @@ async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(monkey
     assert await cli.converse(rerank_thinking=flag, rerank_input_kib=kib) == 0
     assert rerank_budgets == [None if kib is None else kib * 1024]
     assert len(clients) == 3
+    assert [c.cache_research_page_prefix for c in clients] == [cache_enabled, False, False]
     assert agents[0].intent.model.client is clients[0]
     assert agents[0].intent.model.metadata["thinking"] is True
     assert memory_models[0].client is clients[2]
     assert agents[0].engine.config.max_output_tokens == 32768
     assert agents[0].engine.models.planner.model.client is clients[1]
     assert clients[1].metadata["reasoning_effort"] == "medium"
-    assert agents[0].engine.models.worker is agents[0].intent.model
+    assert isinstance(agents[0].engine.models.worker, cli.KarenWorkerModel)
+    assert agents[0].engine.models.worker.pack_final_evidence is cache_enabled
+    assert agents[0].engine.models.worker.model is agents[0].intent.model
     assert rerank_models[0] is (agents[0].intent.model if rerank_thinks else memory_models[0])
     assert rerank_models[0].metadata["thinking"] is rerank_thinks
     assert rerank_models[0].metadata["reasoning_effort"] == ("low" if rerank_thinks else None)
@@ -353,6 +368,7 @@ async def test_cli_registers_and_authorizes_all_available_tools(
         "file.read_text@1.0.0",
         "file.verify_text_sha256@1.0.0",
         "file.verify_html@1.0.0",
+        "file.verify_html@1.1.0",
         "github.render_daily_trending@1.0.0",
         "file.read_text_range@1.0.0",
         "file.write_text@1.0.0",
@@ -369,8 +385,11 @@ async def test_cli_registers_and_authorizes_all_available_tools(
         expected_tools.update({"deepseek.search@1.0.0", "deepseek.fetch@1.0.0"})
         expected_tools.add("deepseek.fetch_search_results@1.0.0")
         expected_tools.add("deepseek.search_followup@1.0.0")
+        expected_tools.update({"deepseek.fetch_search_results@1.1.0",
+                               "deepseek.fetch_research_evidence@1.0.0",
+                               "deepseek.fetch_research_evidence@1.1.0"})
     assert set(policy.allowed_tools) == expected_tools
-    fixed_tools = {"file.verify_html@1.0.0", "github.render_daily_trending@1.0.0"}
+    fixed_tools = {"file.verify_html@1.0.0", "file.verify_html@1.1.0", "github.render_daily_trending@1.0.0"}
     assert not fixed_tools & set(agents[0]._execution_policy().allowed_tools)
     assert fixed_tools <= set(agents[0]._execution_policy(workflow_tools=True).allowed_tools)
     assert set(policy.allowed_side_effect_tools) == {

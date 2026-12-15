@@ -105,8 +105,10 @@ async def test_deepseek_backend_json_object_request_retains_strict_parsing(
     if mode == "json_mode":
         assert calls[0]["response_format"] == {"type": "json_object"}
         assert "tools" not in calls[0]
-        assert "schema" in calls[0]["messages"][1]["content"]
-        assert "写邮件" in calls[0]["messages"][-1]["content"]
+        assert any("Return JSON matching this schema" in message["content"]
+                   for message in calls[0]["messages"] if message["role"] == "user")
+        assert any("写邮件" in message["content"]
+                   for message in calls[0]["messages"] if message["role"] == "user")
     else:
         assert "response_format" not in calls[0]
         assert calls[0]["tools"][0]["function"]["parameters"]["type"] == "object"

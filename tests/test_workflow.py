@@ -1125,3 +1125,59 @@ async def test_workflow_outcome_waits_for_approval_and_survives_restart(tmp_path
         await manager.close()
         store.close()
         await workflows.close()
+
+
+@pytest.mark.parametrize("change", [
+    None, "different_path", "different_bytes", "no_launch", "no_dependency", "rendering", "missing_receipt",
+])
+@pytest.mark.parametrize("verify_version", ["1.0.0", "1.1.0"])
+def test_browser_launch_acceptance_requires_the_exact_criterion_and_committed_chain(change, verify_version):
+    from types import SimpleNamespace
+
+    from karen.workflow.evidence import browser_launch_acceptance
+
+    caps = ["file.write_text@1.0.0", f"file.verify_html@{verify_version}", "browser.open_local_page@1.0.0"]
+    graph = SimpleNamespace(nodes=[
+        SimpleNamespace(
+            id=node_id, kind="tool", capability=SimpleNamespace(key=cap),
+            depends_on=[parent] if parent else [],
+        )
+        for (node_id, parent), cap in zip(
+            [("write", None), ("read", "write"), ("launch", "read")], caps, strict=True
+        )
+    ])
+    artifacts = [
+        {"source_node": node_id, "capability": cap, "output": {"path": "/tmp/demo.html", **output}}
+        for node_id, cap, output in zip(
+            ("write", "read", "launch"), caps,
+            ({"bytes_written": 100}, {"bytes_verified": 100}, {"launch_requested": True}), strict=True,
+        )
+    ]
+    criterion = SimpleNamespace(
+        id="browser_launch", description="完成写入和回读后发出本地浏览器打开该文件的请求。",
+    )
+    if change == "different_path":
+        artifacts[2]["output"]["path"] = "/tmp/another.html"
+    elif change == "different_bytes":
+        artifacts[1]["output"]["bytes_verified"] = 99
+    elif change == "no_launch":
+        artifacts[2]["output"]["launch_requested"] = False
+    elif change == "no_dependency":
+        graph.nodes[2].depends_on = []
+    elif change == "rendering":
+        criterion.description = "完成写入和回读后，成功渲染该文件。"
+    elif change == "missing_receipt":
+        artifacts.pop(0)
+
+    verdict = browser_launch_acceptance([criterion], graph, {"artifacts": artifacts})
+
+    if change is None:
+        assert verdict.verdict == "supported"
+        assert verdict.criterion_id == "browser_launch"
+        assert verdict.evidence == [
+            "/evidence/artifacts/0/output/path",
+            "/evidence/artifacts/1/output/bytes_verified",
+            "/evidence/artifacts/2/output/launch_requested",
+        ]
+    else:
+        assert verdict is None

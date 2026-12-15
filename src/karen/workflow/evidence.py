@@ -95,10 +95,16 @@ def browser_launch_acceptance(criteria, graph, evidence):
     ):
         return None
 
-    capabilities = ("file.write_text@1.0.0", "file.verify_html@1.0.0", "browser.open_local_page@1.0.0")
+    write_key = "file.write_text@1.0.0"
+    verify_key = "file.verify_html"
+    launch_key = "browser.open_local_page@1.0.0"
+    capabilities = (write_key, verify_key, launch_key)
+    verify_versions = ("file.verify_html@1.0.0", "file.verify_html@1.1.0")
     receipts = {}
     for index, artifact in enumerate(evidence["artifacts"]):
         capability = artifact.get("capability")
+        if capability in verify_versions:
+            capability = verify_key
         if capability not in capabilities:
             continue
         if capability in receipts or not isinstance(artifact.get("output"), dict):
@@ -123,8 +129,8 @@ def browser_launch_acceptance(criteria, graph, evidence):
     nodes = {node.id: node for node in graph.nodes}
     chain = [nodes.get(artifact.get("source_node")) for _, artifact in indexed]
     if any(
-        node is None or node.kind != "tool" or node.capability.key != capability
-        for node, capability in zip(chain, capabilities, strict=True)
+        node is None or node.kind != "tool" or node.capability.key != artifact["capability"]
+        for node, (_, artifact) in zip(chain, indexed, strict=True)
     ):
         return None
     writer, reader, launcher = chain

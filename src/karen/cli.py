@@ -39,6 +39,7 @@ from .intent import IntentRecognizer, IntentSession
 from .message import messages
 from .model.models import (
     KarenPlannerModel,
+    KarenWorkerModel,
     configure_execution_output_limits,
     deepseek_client,
     memory_embeddings,
@@ -63,6 +64,7 @@ from .task.terminal_rendering import (
 )
 from .task.todos import TodoConsole
 from .tools.deepseek_web import (
+    deepseek_fetch_research_evidence_tool,
     deepseek_fetch_search_results_tool,
     deepseek_search_followup_tool,
     deepseek_web_tools,
@@ -74,6 +76,7 @@ from .tools.git import git_clone_tool
 from .tools.gmail import GmailClient, GmailCredentials
 from .tools.gmail_tools import gmail_tools
 from .tools.local import file_create_directory_tool, file_edit_text_tool
+from .tools.output_contracts import nonnegative_counts_version
 from .tools.run_artifacts import run_artifacts_tool
 from .tools.web import web_read_page_tool
 from .workflow import ReusableWorkflows
@@ -310,6 +313,12 @@ async def register_gmail_tools(engine, resources, resources_guard):
 
 
 async def register_execution_tools(engine, resources, resources_guard):
+    def register(definition):
+        engine.register_tool(definition)
+        tightened = nonnegative_counts_version(definition)
+        if tightened is not None:
+            engine.register_tool(tightened)
+
     public_web = None
     for tool_factory in (
         file_read_text_tool,
@@ -330,7 +339,7 @@ async def register_execution_tools(engine, resources, resources_guard):
             )
         else:
             definition = tool_factory()
-        engine.register_tool(resources_guard.file_tool(
+        register(resources_guard.file_tool(
             definition, write=tool_factory in {file_write_text_tool, file_edit_text_tool, file_create_directory_tool},
         ))
     engine.register_tool(resources_guard.independent_read(github_trending_renderer()))
@@ -343,11 +352,12 @@ async def register_execution_tools(engine, resources, resources_guard):
         http = await resources.enter_async_context(httpx.AsyncClient(trust_env=False))
         search, fetch = deepseek_web_tools(http, api_key)
         public_web = search.handler, fetch.handler
+        batch_fetch = deepseek_fetch_search_results_tool(search, fetch)
         for definition in (
-            search, fetch, deepseek_fetch_search_results_tool(search, fetch),
+            search, fetch, batch_fetch, deepseek_fetch_research_evidence_tool(batch_fetch),
             deepseek_search_followup_tool(search),
         ):
-            engine.register_tool(resources_guard.independent_read(definition))
+            register(resources_guard.independent_read(definition))
     if os.environ.get("TAVILY_API_KEY", "").strip():
         engine.register_tool(resources_guard.independent_read(tavily_search_tool(trust_env=False)))
     await register_gmail_tools(engine, resources, resources_guard)
@@ -372,7 +382,11 @@ async def converse(
         print(messages.CLI_WEIXIN_SHARED_TASKS_FLAGS, file=sys.stderr)
         return 1
     credentials = await bind_weixin() if wechat else None
-    backend = deepseek_client()
+    backend = deepseek_client(
+        cache_research_page_prefix=os.environ.get(
+            "KAREN_RESEARCH_PAGE_PREFIX_CACHE", "on"
+        ).strip().lower() == "on",
+    )
     observer = create_observer()
     async with AsyncExitStack() as resources:
         task_store = None
@@ -413,7 +427,11 @@ async def converse(
         )
         models = ModelBindings(
             planner=KarenPlannerModel(ObservedModel(planner, observer)),
-            worker=model,
+            worker=KarenWorkerModel(
+                model, pack_final_evidence=(
+                    os.environ.get("KAREN_FINAL_EVIDENCE_HANDOFF", "on").strip().lower() == "on"
+                ),
+            ),
         )
         Path(config.runs_dir).mkdir(parents=True, exist_ok=True)
         resources_guard = ExecutionResources(observer)

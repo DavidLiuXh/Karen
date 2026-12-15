@@ -190,7 +190,10 @@ class Karen:
             # Internal verifier contracts need not inflate the general planner prompt.
             private_tools = {verify}
             if not workflow_tools:
-                private_tools.update({"github.render_daily_trending@1.0.0", "file.verify_html@1.0.0"})
+                private_tools.update({
+                    "github.render_daily_trending@1.0.0", "file.verify_html@1.0.0",
+                    "file.verify_html@1.1.0",
+                })
             policy.allowed_tools = [tool for tool in policy.allowed_tools if tool not in private_tools]
         return policy
 

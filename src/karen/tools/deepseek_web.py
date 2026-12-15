@@ -1,7 +1,9 @@
 """Read-only tools for DeepSeek's standalone Search and Fetch APIs."""
 
 import asyncio
+import re
 import time
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 import httpx
@@ -277,4 +279,87 @@ def deepseek_search_followup_tool(search):
         },
         handler=follow_up,
         read_only=True,
+    )
+
+
+def research_excerpt(content, focus):
+    """Keep verbatim, source-ordered evidence windows around the research focus."""
+    window = 960
+    if len(content) <= 4200:
+        return content
+    # Long articles can contain distinct passages far from the focus term. Only
+    # collapse exact adjacent boilerplate runs there, preserving every unique line.
+    if len(content) > 5000:
+        return re.sub(
+            r"(?m)^([^\n]{24,})\n(?:\1\n){2,}",
+            lambda match: match[1] + "\n[... repeated identical lines omitted ...]\n",
+            content,
+        )
+    words = set(re.findall(r"[a-z0-9]{4,}", focus.casefold())) - {
+        "about", "from", "that", "this", "what", "with", "which", "would", "should",
+    }
+    for phrase in re.findall(r"[\u3400-\u9fff]{2,}", focus):
+        words.update(phrase[i : i + 2] for i in range(len(phrase) - 1))
+    if not words:
+        return content
+    ranked = []
+    caveats = (
+        "however", "uncertain", "limitation", "no evidence", "cannot establish", "only observed",
+        "但", "不确定", "限制", "反对", "不能证明",
+    )
+    for start in range(0, len(content), 780):
+        excerpt = content[start : start + window].casefold()
+        score = sum(word in excerpt for word in words)
+        if score:
+            ranked.append((score, any(term in excerpt for term in caveats), start))
+    if not ranked:
+        return content
+
+    chosen = []
+    for item in sorted(ranked, key=lambda item: (-item[0], not item[1], item[2])):
+        if all(abs(item[2] - previous[2]) >= window for previous in chosen):
+            chosen.append(item)
+        if len(chosen) == 2:
+            break
+    remaining = [
+        item for item in ranked
+        if all(abs(item[2] - previous[2]) >= window for previous in chosen)
+    ]
+    if remaining:
+        chosen.append(max(remaining, key=lambda item: (item[1], item[0], -item[2])))
+    spans = [(0, 500), (len(content) - 400, len(content))]
+    spans.extend((max(0, start - 100), min(len(content), start + window)) for _, _, start in chosen)
+    joined = []
+    for start, end in sorted(spans):
+        if joined and start <= joined[-1][1]:
+            joined[-1] = (joined[-1][0], max(end, joined[-1][1]))
+        else:
+            joined.append((start, end))
+    return "\n\n[... source text omitted ...]\n\n".join(content[start:end] for start, end in joined)
+
+
+def deepseek_fetch_research_evidence_tool(batch_fetch):
+    """Use focused excerpts for open-ended research, keeping the full fetch tool available."""
+    async def read(data, context):
+        result = await batch_fetch.handler({"results": data["results"]}, context)
+        pages = []
+        for page in result["pages"]:
+            original = page["content"]
+            excerpt = research_excerpt(original, data["focus"])
+            pages.append({**page, "content": excerpt, "truncated": page["truncated"] or excerpt != original})
+        return {"pages": pages}
+
+    return replace(
+        batch_fetch,
+        name="deepseek.fetch_research_evidence",
+        description="Read ranked results as focused verbatim excerpts for open research. Bind the entire results "
+        "array and its query as focus. Preserves the source URL and fetch errors. The truncation flag indicates "
+        "partial evidence and extracted_bytes describes the fetched page before excerpting. Use full fetch "
+        "instead for exhaustive coverage, exact reading, or when context around a quotation is essential.",
+        input_schema={
+            **batch_fetch.input_schema,
+            "properties": {**batch_fetch.input_schema["properties"], "focus": {"type": "string"}},
+            "required": [*batch_fetch.input_schema["required"], "focus"],
+        },
+        handler=read,
     )

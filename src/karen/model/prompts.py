@@ -109,3 +109,16 @@ PLANNER_BINDING_REPAIR = """
 只有目标给出的常量事实可以直接用作字面值。只返回包含 input_bindings 的对象。
 程序会保留图的其他部分并校验完整图。
 """
+
+PDF_DOWNLOAD_PLANNING = """
+When the user asks to save publicly obtainable PDFs locally and file.download_public_pdfs is authorized,
+use that tool for the batch; no dynamic graph nodes are needed. Bind the ordered documents array with
+titles and verified public PDF source URLs (or an empty urls array for an item without candidates).
+Do not invent plausible-looking links. If needed, discover authoritative direct URLs first.
+Choose the user-specified directory; otherwise use the default path in the tool catalog. This is a
+local disk write requiring the ordinary approval gate. Do not extract or rewrite PDFs as UTF-8.
+Bind the tool's whole /files array unchanged as the delivery output (including [] if no files saved).
+Use its per-document results for the user-visible summary, distinguish saved PDFs from access errors,
+URLs not located and other skips, and never substitute a summary file, a link or HTML for a PDF.
+Only claim files actually saved; these local files are recorded by path, not backed up or sent via Weixin.
+"""

@@ -378,6 +378,7 @@ async def test_cli_registers_and_authorizes_all_available_tools(
         "browser.open_local_page@1.0.0",
         "web.read_page@1.0.0",
         "web.read_page@1.1.0",
+        "file.download_public_pdfs@1.0.0",
         "runs.read_artifacts@1.0.0",
     }
     if api_key:
@@ -397,6 +398,7 @@ async def test_cli_registers_and_authorizes_all_available_tools(
     assert not fixed_tools & set(agents[0]._execution_policy().allowed_tools)
     assert fixed_tools <= set(agents[0]._execution_policy(workflow_tools=True).allowed_tools)
     assert set(policy.allowed_side_effect_tools) == {
+        "file.download_public_pdfs@1.0.0",
         "file.write_text@1.0.0",
         "file.edit_text@1.0.0",
         "file.create_directory@1.0.0",

@@ -6,6 +6,7 @@ import json
 import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -156,9 +157,17 @@ class TaskManager:
         for entry in entries:
             item = dict(entry)
             if item["kind"] == "file":
-                path = self.store.files / item["relative_path"] if item["available"] else None
-                item["available"] = bool(path and path.is_file() and not path.is_symlink())
-                item["path"] = str(path) if item["available"] else None
+                if item.get("storage") == "path_only":
+                    path = Path(item["source_path"])
+                    try:
+                        item["available"] = path.is_file() and path.resolve() == path
+                    except (OSError, RuntimeError, ValueError):
+                        item["available"] = False
+                    item["path"] = str(path)
+                else:
+                    path = self.store.files / item["relative_path"] if item["available"] else None
+                    item["available"] = bool(path and path.is_file() and not path.is_symlink())
+                    item["path"] = str(path) if item["available"] else None
             items.append(item)
         return items
 
@@ -168,6 +177,8 @@ class TaskManager:
             if item["kind"] == "file":
                 if item["available"]:
                     lines.append(messages.TASK_DELIVERY_FILE.format(name=item["name"], path=item["path"]))
+                elif item.get("storage") == "path_only":
+                    lines.append(messages.TASK_LOCAL_FILE_MISSING.format(path=item["path"]))
                 else:
                     lines.append(messages.TASK_DELIVERY_MISSING.format(name=item["name"]))
             elif item["kind"] == "file_limit":

@@ -7,6 +7,7 @@ from pathlib import Path
 from dynamic_graph import RunResult
 
 from ..message import messages
+from ..tools.pdf_download import CAPABILITY as PDF_DOWNLOAD_CAPABILITY, MAX_DOCUMENTS
 
 # Inline numbered prose starts at a line boundary or after a colon. Later
 # entries follow a semicolon. Preserve code spans and fenced blocks.
@@ -126,6 +127,22 @@ def committed_file_operations(result: RunResult):
             if record["source_node"] != artifact.get("node_id"):
                 continue
             output = record["output"]
+            if record["capability"] == PDF_DOWNLOAD_CAPABILITY:
+                if not isinstance(output, dict):
+                    continue
+                paths, writes = output.get("files"), output.get("written")
+                if not isinstance(paths, list) or not isinstance(writes, list) or len(writes) > MAX_DOCUMENTS:
+                    continue
+                if not all(isinstance(item, dict) and isinstance(item.get("path"), str)
+                           and item["path"] and not any(ord(c) < 32 for c in item["path"])
+                           and type(item.get("bytes_written")) is int and item["bytes_written"] > 0
+                           for item in writes):
+                    continue
+                if paths != [item["path"] for item in writes] or len(paths) != len(set(paths)):
+                    continue
+                for item in writes:
+                    yield PDF_DOWNLOAD_CAPABILITY, item
+                continue
             target = output["path"]
             if not isinstance(target, str) or not target or any(ord(c) < 32 for c in target):
                 continue
@@ -142,7 +159,8 @@ def _completed_file_operations(result: RunResult) -> list[str]:
     paths = result.outputs.get("files")
     declared = {path for path in paths if isinstance(path, str)} if isinstance(paths, list) else None
     for capability, output in committed_file_operations(result):
-        if capability in FILE_WRITE_CAPABILITIES and type(output.get("bytes_written")) is int:
+        if (capability in FILE_WRITE_CAPABILITIES or capability == PDF_DOWNLOAD_CAPABILITY
+                ) and type(output.get("bytes_written")) is int:
             if declared is None or output["path"] in declared:
                 operations.append(messages.PARTIAL_FILE_WRITTEN.format(path=output["path"]))
         elif capability == "browser.open_local_page@1.0.0" and output.get("launch_requested") is True:

@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile, mkdtemp
 from ..intent import IntentSession
 from ..message import messages
 from ..model.response import FILE_WRITE_CAPABILITIES, committed_file_operations
+from ..tools.pdf_download import CAPABILITY as PDF_DOWNLOAD_CAPABILITY
 
 MAX_FILE_BYTES = 1_048_576
 MAX_DELIVERY_FILES = 32
@@ -258,6 +259,8 @@ class TaskStore:
             self.db.execute("UPDATE tasks SET closed=1 WHERE task_id=?", (task_id,))
 
     def read_snapshot(self, task_id, turn_id, entry):
+        if entry.get("storage") == "path_only":
+            raise OSError("This delivery has no backup")
         relative = Path(entry["relative_path"])
         if (relative.is_absolute() or len(relative.parts) != 4
                 or relative.parts[:2] != (task_id, turn_id) or ".." in relative.parts
@@ -286,6 +289,7 @@ class TaskStore:
                 candidates = [
                     entry for entry in entries
                     if entry.get("kind") == "file" and entry.get("available")
+                    and entry.get("storage") != "path_only"
                     and (entry.get("source_path") == source or (
                         not entry.get("source_path") and entry.get("name") == original.name
                         and sum(Path(path).name == original.name for path in paths) == 1
@@ -323,9 +327,14 @@ class TaskStore:
         if not isinstance(paths, list) or not paths:
             return ()
         written = set()
+        path_only = {}
         for capability, output in committed_file_operations(result):
-            if capability in FILE_WRITE_CAPABILITIES and type(output.get("bytes_written")) is int:
+            if type(output.get("bytes_written")) is not int:
+                continue
+            if capability in FILE_WRITE_CAPABILITIES:
                 written.add(output["path"])
+            elif capability == PDF_DOWNLOAD_CAPABILITY:
+                path_only[output["path"]] = output["bytes_written"]
         root = Path("/tmp").resolve()
         entries = []
         seen = set()
@@ -336,6 +345,15 @@ class TaskStore:
             source = Path(value)
             name = source.name or "file"
             entry = {"kind": "file", "name": name, "available": False}
+            if value in path_only and source.is_absolute() and source.suffix.lower() == ".pdf":
+                entry.update(storage="path_only", source_path=value, size_bytes=path_only[value])
+                try:
+                    entry["available"] = (source.resolve() == source and source.is_file()
+                                          and source.stat().st_size == path_only[value])
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                entries.append(entry)
+                continue
             try:
                 if value in written and source.is_relative_to(root) and source.resolve() == source:
                     relative = Path(task_id) / turn_id / str(len(entries) + 1) / name

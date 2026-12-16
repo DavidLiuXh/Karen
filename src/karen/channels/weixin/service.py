@@ -190,7 +190,8 @@ class WeixinChannel:
             history = list(self.manager.store.history(task_id))
             for turn in reversed(history):
                 entries = json.loads(turn["deliverables_json"])
-                snapshots = [entry for entry in entries if entry["kind"] == "file"]
+                snapshots = [entry for entry in entries if entry["kind"] == "file"
+                             and entry.get("storage") != "path_only"]
                 prepared = self.store.files_for(turn["run_id"]) if turn["run_id"] else ()
                 if not (snapshots or prepared):
                     continue

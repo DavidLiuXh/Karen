@@ -11,6 +11,7 @@ from uuid import uuid4
 from dynamic_graph.execution.errors import ToolCallError
 
 from ..observability import Observer
+from ..tools.pdf_download import CAPABILITY as PDF_DOWNLOAD_CAPABILITY, MAX_DOCUMENTS
 
 
 class ExecutionResources:
@@ -52,6 +53,13 @@ class ExecutionResources:
         summary = {}
         for key, value in inputs.items():
             if key == "path" and target is not None:
+                continue
+            if tool == PDF_DOWNLOAD_CAPABILITY and key == "documents" and isinstance(value, list):
+                summary[key] = {
+                    "items": len(value),
+                    "titles": [item["title"][:100] for item in value[:MAX_DOCUMENTS]
+                               if isinstance(item, dict) and isinstance(item.get("title"), str)],
+                }
                 continue
             if tool == "git.clone@1.0.0" and key == "url":
                 try:

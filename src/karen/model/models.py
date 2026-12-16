@@ -28,6 +28,7 @@ from .planner_schemas import (
 from .prompts import (
     FINAL_DELIVERY_PLANNING,
     LOCAL_EDIT_PLANNING,
+    PDF_DOWNLOAD_PLANNING,
     PLANNER_BINDING_REPAIR,
     PLANNER_BINDING_REPAIR_SYSTEM,
     PLANNER_RESPONSE_WITHOUT_RECALL,
@@ -266,7 +267,8 @@ class KarenPlannerModel:
         backend_request = replace(
             request,
             system_instruction=(request.system_instruction + self.web_tool_selection + followup + FINAL_DELIVERY_PLANNING
-                                + LOCAL_EDIT_PLANNING),
+                                + LOCAL_EDIT_PLANNING
+                                + (PDF_DOWNLOAD_PLANNING if "file.download_public_pdfs" in tools else "")),
             input_data=prefer_count_contracts(ordered_data, extra_tools={"web.read_page"}),
         )
         scope = _binding_repair_scope(data.get("repair"))

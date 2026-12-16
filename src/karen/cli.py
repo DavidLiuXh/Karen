@@ -76,6 +76,7 @@ from .tools.git import git_clone_tool
 from .tools.gmail import GmailClient, GmailCredentials
 from .tools.gmail_tools import gmail_tools
 from .tools.local import file_create_directory_tool, file_edit_text_tool
+from .tools.pdf_download import pdf_download_tool
 from .tools.output_contracts import echoed_query_version, nonnegative_counts_version
 from .tools.run_artifacts import run_artifacts_tool
 from .tools.web import web_read_page_tool
@@ -443,6 +444,10 @@ async def converse(
         engine = DynamicGraphEngine(config=config, models=models)
         weixin_engine = DynamicGraphEngine(config=config, models=models) if wechat and cli else engine
         public_web = await register_execution_tools(engine, resources, resources_guard)
+        if cli or not wechat:
+            engine.register_tool(resources_guard.file_tool(
+                pdf_download_tool(), root=Path.home(), write=True, external_effects=True,
+            ))
         if weixin_engine is not engine:
             await register_execution_tools(weixin_engine, resources, resources_guard)
         if not os.environ.get("TAVILY_API_KEY", "").strip():

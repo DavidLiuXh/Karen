@@ -103,7 +103,10 @@ def render_reply(console, text, *, task_id=None, title=None, state=None, deliver
                 path.stylize("link " + Path(item["path"]).as_uri())
                 parts.append(path)
             elif item["kind"] == "file":
-                parts.append(Text(messages.TASK_DELIVERY_MISSING.format(name=item["name"]), style="yellow"))
+                warning = (messages.TASK_LOCAL_FILE_MISSING.format(path=item["path"])
+                           if item.get("storage") == "path_only"
+                           else messages.TASK_DELIVERY_MISSING.format(name=item["name"]))
+                parts.append(Text(warning, style="yellow"))
             elif item["kind"] == "file_limit":
                 parts.append(Text(messages.TASK_DELIVERY_LIMIT, style="yellow"))
     console.print()

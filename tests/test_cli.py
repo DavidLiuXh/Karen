@@ -377,6 +377,7 @@ async def test_cli_registers_and_authorizes_all_available_tools(
         "git.clone@1.0.0",
         "browser.open_local_page@1.0.0",
         "web.read_page@1.0.0",
+        "web.read_page@1.1.0",
         "runs.read_artifacts@1.0.0",
     }
     if api_key:

@@ -34,7 +34,7 @@ def nonnegative_counts_version(definition):
     return replace(definition, version=COUNT_CONTRACT_VERSION, output_schema=output)
 
 
-def prefer_count_contracts(data):
+def prefer_count_contracts(data, *, extra_tools=()):
     """Show new contracts to new planners, retaining any old graph under repair."""
     catalog = data.get("allowed_capabilities")
     if not catalog:
@@ -53,6 +53,11 @@ def prefer_count_contracts(data):
                 if isinstance(r := node.get("capability"), dict)
                 and isinstance(r.get("name"), str) and isinstance(r.get("version"), str)}
 
+    legacy_keys.update(
+        (c["name"], _LEGACY_VERSION) for c in catalog
+        if c.get("kind") == "tool" and c.get("version") == COUNT_CONTRACT_VERSION
+        and c.get("name") in extra_tools
+    )
     repair = data.get("repair") or {}
     hidden = legacy_keys - graph_references(repair.get("previous_response"))
     if not hidden:

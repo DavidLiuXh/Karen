@@ -5,6 +5,7 @@ from dataclasses import replace
 
 COUNT_CONTRACT_VERSION = "1.1.0"
 _LEGACY_VERSION = "1.0.0"
+_ECHO_QUERY_TOOLS = {"deepseek.search", "deepseek.search_followup"}
 _COUNT_PATHS = {
     "file.verify_html": (
         ("properties", "bytes_verified"),
@@ -40,7 +41,8 @@ def prefer_count_contracts(data, *, extra_tools=()):
     if not catalog:
         return data
     upgraded = {c["name"] for c in catalog if c.get("kind") == "tool"
-                and c.get("version") == COUNT_CONTRACT_VERSION and c.get("name") in _COUNT_PATHS}
+                and c.get("version") == COUNT_CONTRACT_VERSION
+                and c.get("name") in (_COUNT_PATHS.keys() | _ECHO_QUERY_TOOLS)}
     legacy_keys = {(name, _LEGACY_VERSION) for name in upgraded}
 
     def graph_references(response):
@@ -76,3 +78,13 @@ def prefer_count_contracts(data, *, extra_tools=()):
             ex for ex in data["examples"] if not graph_references(ex.get("response")) & hidden
         ]
     return projected
+
+
+def echoed_query_version(definition):
+    """Publish the bounds already guaranteed by the query echo."""
+    if definition.version != _LEGACY_VERSION or definition.name not in _ECHO_QUERY_TOOLS:
+        return None
+    output = deepcopy(definition.output_schema)
+    # search echoes verbatim; followup strips and its input allows the skip sentinel.
+    output["properties"]["query"] = deepcopy(definition.input_schema["properties"]["query"])
+    return replace(definition, version=COUNT_CONTRACT_VERSION, output_schema=output)

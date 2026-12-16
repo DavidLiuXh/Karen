@@ -385,7 +385,10 @@ async def test_cli_registers_and_authorizes_all_available_tools(
     if deepseek_key:
         expected_tools.update({"deepseek.search@1.0.0", "deepseek.fetch@1.0.0"})
         expected_tools.add("deepseek.fetch_search_results@1.0.0")
-        expected_tools.add("deepseek.search_followup@1.0.0")
+        expected_tools.update({
+            "deepseek.search_followup@1.0.0", "deepseek.search_followup@1.1.0",
+            "deepseek.search@1.1.0",
+        })
         expected_tools.update({"deepseek.fetch_search_results@1.1.0",
                                "deepseek.fetch_research_evidence@1.0.0",
                                "deepseek.fetch_research_evidence@1.1.0"})

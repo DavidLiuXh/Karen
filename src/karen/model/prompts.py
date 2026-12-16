@@ -50,7 +50,9 @@ returns a required string query (maxLength 128), empty when coverage suffices. A
 record that could resolve an important decision date or rationale is a gap when only secondary
 evidence exists. Keep decision, announcement and effective dates distinct. Bind the targeted query
 to deepseek.search_followup, pass its whole results array to deepseek.fetch_search_results, and give
-synthesis both passes and any unresolved evidence gaps.
+synthesis both passes and any unresolved evidence gaps. Use the catalog's output schema
+for registered tool results, including the echoed query; do not copy the input bound
+onto a state receiving an older unbounded tool output.
 Each existing evidence-extraction worker emits separate coverage and full evidence in the same call. An empty follow-up query skips the network call.
 Use a plain string schema for coverage and give the worker a target of about 512
 characters in its instruction. Keep the output, state and receiving input schemas for

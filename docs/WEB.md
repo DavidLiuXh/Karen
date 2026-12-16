@@ -52,3 +52,7 @@ Karen 的 Tavily 搜索和 DeepSeek 网页工具直连供应商 API，HTTPX 不�
 `deepseek.search_followup` 接收该判断节点产生的查询。空字符串跳过网络请求，非空查询执行一次定向搜索，
 搜索结果可继续绑定到批量正文读取。失败通过 `search_error` 标记，首轮证据仍可用于综合。
 简单查询通常直接走首轮路径。
+
+### 搜索工具的查询回显
+
+`deepseek.search@1.1.0` 和 `deepseek.search_followup@1.1.0` 的输出 `query` 沿用输入能够保证的长度范围。补查仍可用空查询跳过网络请求；旧版本保留，已保存的流程数据无需迁移。

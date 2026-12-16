@@ -536,6 +536,19 @@ class RecallResult(Contract):
         data["details"] = [hit.context() for hit in self.details]
         return data
 
+MATCHING_EXCERPT_BYTES = 1024
+
+
+def decision_excerpt(text: str, max_bytes: int) -> str:
+    """Keep the beginning and end of a long UTF-8 source visible."""
+    raw = text.encode()
+    if len(raw) <= max_bytes:
+        return text
+    marker = "\n[…省略中段…]\n"
+    half = (max_bytes - len(marker.encode())) // 2
+    return raw[:half].decode(errors="ignore") + marker + raw[-half:].decode(errors="ignore")
+
+
 def recall_decision_context(context: dict) -> dict:
     """Drop retrieval diagnostics and empty optional fields from decision inputs."""
     data = {key: value for key, value in context.items() if key != "snapshot_revision"}

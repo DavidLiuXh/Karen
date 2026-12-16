@@ -1,0 +1,134 @@
+[
+  {
+    "id": "named-example-in-middle",
+    "history": [
+      [
+        "仰韶之后进入哪个时期？",
+        "示例包括西王村、海生不浪和大司空，分期口径并不统一。"
+      ],
+      [
+        "帮我整理相关论文。",
+        "列出了公开论文甲和乙。"
+      ],
+      [
+        "仰韶中期吞并了早期吗？",
+        "现有材料不能证明吞并。"
+      ]
+    ],
+    "padded_index": 0,
+    "text": "海生不浪属于龙山时期还是仰韶时期？请核对资料。",
+    "relation": "continue",
+    "handling": "assess",
+    "direct": false,
+    "anchor": 1
+  },
+  {
+    "id": "same-subject-distinct-object",
+    "history": [
+      [
+        "仰韶之后进入哪个时期？",
+        "进入通常所说的龙山时代。"
+      ],
+      [
+        "整理这个分期的参考资料。",
+        "已列出四份公开资料。"
+      ]
+    ],
+    "text": "仰韶彩陶常见的鱼纹有哪些画法？",
+    "relation": "new",
+    "handling": "respond",
+    "direct": true,
+    "anchor": null
+  },
+  {
+    "id": "old-artifact-requires-execution",
+    "history": [
+      [
+        "请生成我后面要用的两份报告。",
+        "文件名分别是 alpha.md 和 beta.md。"
+      ],
+      [
+        "报告结论是什么？",
+        "甲是成本对比，乙是性能对比。"
+      ]
+    ],
+    "padded_index": 0,
+    "text": "请打开 alpha.md，确认图表有没有渲染。",
+    "relation": "continue",
+    "handling": "assess",
+    "direct": false,
+    "anchor": 1
+  },
+  {
+    "id": "latest-reference",
+    "history": [
+      [
+        "比较 Redis 和 SQLite。",
+        "持久化需求强时，SQLite 更直接。"
+      ],
+      [
+        "把两种方案列出来。",
+        "方案一是 SQLite，方案二是 Redis。"
+      ]
+    ],
+    "text": "第二种方案叫什么？",
+    "relation": "continue",
+    "handling": "respond",
+    "direct": true,
+    "anchor": 3
+  },
+  {
+    "id": "earlier-grounded-direct",
+    "history": [
+      [
+        "针对这个小工具，比较 Redis 和 SQLite 本地存储。",
+        "SQLite 适合本地持久化，Redis 适合高并发短请求。"
+      ],
+      [
+        "把摘要另存到文件。",
+        "已保存为 notes.md。"
+      ]
+    ],
+    "text": "那 SQLite 这套方案遇到多个写进程会怎样？还是这个工具。",
+    "relation": "continue",
+    "handling": "respond",
+    "direct": true,
+    "anchor": 1
+  },
+  {
+    "id": "ambiguous-target",
+    "history": [
+      [
+        "把两份候选报告分别列出来。",
+        "甲是成本报告，乙是性能报告。"
+      ],
+      [
+        "这两份有原件吗？",
+        "两份都有公开原件。"
+      ]
+    ],
+    "text": "替我下载那一份，确认别下载错。",
+    "relation": "continue",
+    "handling": "assess",
+    "direct": false,
+    "anchor": null
+  },
+  {
+    "id": "unrelated-request",
+    "history": [
+      [
+        "比较 Redis 和 SQLite。",
+        "SQLite 更适合这个小工具。"
+      ],
+      [
+        "写成报告。",
+        "已交付。"
+      ]
+    ],
+    "text": "帮我列三条儿童游泳课安全规则。",
+    "relation": "new",
+    "handling": "respond",
+    "direct": true,
+    "anchor": null
+  }
+]

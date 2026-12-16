@@ -440,8 +440,11 @@ class Karen:
             session, "user_message", input_payload, warnings,
             occurred_at=received_at,
         )
+        selected = session.routing.task_answer_index
+        refers_to_older_exchange = selected is not None and selected < len(session.messages) - 1
         if (
             self.workflows is not None
+            and not refers_to_older_exchange
             and previous_goal is not None
             and (previous_run_id or previous_goal.context.get("workflow") or previous_goal.request_id)
         ):
@@ -458,12 +461,15 @@ class Karen:
         bound_delivery = None
         task_ids = task_reference_ids(user_input)
         assess = session.routing.handling == "assess"
+        # A newer delivery is not evidence about a selected older result.
+        # Explicit task references still use the existing history lookup.
+        bound_task_for_lookup = None if refers_to_older_exchange else bound_task_id
         resolve_explicit = bool(task_ids) and (
             assess or ("question" in session.routing.input_types and not session.routing.capability_question)
         )
-        if resolve_explicit or (bound_task_id and assess):
+        if resolve_explicit or (bound_task_for_lookup and assess):
             archived = await self._recorded_task_history(
-                session, user_input, task_ids=task_ids, bound_task_id=bound_task_id,
+                session, user_input, task_ids=task_ids, bound_task_id=bound_task_for_lookup,
             )
             if archived is not None and archived["match_reason"] == "bound_task":
                 bound_delivery = {
@@ -495,7 +501,7 @@ class Karen:
             if assess and not task_ids and (not bound_task_id or requires_history):
                 archived = await self._recorded_task_history(
                     session, user_input, task_ids=task_ids,
-                    search_quotes=requires_history, bound_task_id=bound_task_id,
+                    search_quotes=requires_history, bound_task_id=bound_task_for_lookup,
                 )
             if archived is not None:
                 files = archived["goal"].get("delivered_files")

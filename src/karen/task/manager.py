@@ -121,6 +121,25 @@ class TaskManager:
             for task in self.tasks.values()
         )
 
+    def historical_candidates(self, session, source, after):
+        if self.store is None or self._closed:
+            return ()
+        project = session.user_context.get("project_id")
+        if project is not None and (not isinstance(project, str) or not project):
+            return ()
+        channel = session.user_context.get("reply_channel")
+        if channel == "weixin" and self._weixin_source_key(source) is not None:
+            prefix = f"weixin:{self._weixin_owner_key}:"
+            return self.store.recent_history_candidates(
+                project=project, channel="weixin", owner_prefix=prefix, after=after,
+            )
+        # The Todo marker requests capture for a human typing at the same CLI.
+        # It is a feature annotation, not a different transport. Unknown
+        # sources still fail closed, and storage checks the bound owner.
+        if channel is None and (source is None or source == TODO_USER_INPUT):
+            return self.store.recent_history_candidates(project=project, channel="cli", after=after)
+        return ()
+
     def session_for(self, task):
         if task.session is None:
             try:

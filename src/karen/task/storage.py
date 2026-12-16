@@ -116,6 +116,34 @@ class TaskStore:
             ORDER BY t.rowid
         """).fetchall()
 
+    def recent_history_candidates(self, *, project, channel, after, owner_prefix=None):
+        """Read titles only after the candidate's project and channel are verified."""
+        if channel == "cli" and self.db.execute(
+            "SELECT 1 FROM task_settings WHERE key='weixin_owner'"
+        ).fetchone() is not None:
+            # Legacy shared stores do not retain immutable turn provenance after
+            # approval/requeue. Do not infer channel rights from their latest turn.
+            return ()
+        if channel not in {"cli", "weixin"} or (channel == "weixin" and not owner_prefix):
+            return ()
+        marker = "weixin" if channel == "weixin" else None
+        return self.db.execute("""
+            SELECT t.task_id, t.title, r.turn_no
+            FROM tasks t JOIN task_turns r ON r.turn_id = (
+                SELECT turn_id FROM task_turns WHERE task_id=t.task_id ORDER BY turn_no DESC LIMIT 1
+            )
+            WHERE t.closed=0 AND r.state='completed' AND julianday(r.received_at)>=julianday(?)
+              AND json_extract(t.session, '$.user_context.project_id') IS ?
+              AND json_extract(t.session, '$.user_context.reply_channel') IS ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM task_turns x WHERE x.task_id=t.task_id AND
+                  CASE WHEN ? IS NULL THEN x.input_source IS NOT NULL
+                       ELSE x.input_source IS NULL OR instr(x.input_source, ?)<>1 END
+              )
+            ORDER BY julianday(r.received_at) DESC, t.task_id
+            LIMIT 24
+        """, (after.isoformat(), project, marker, owner_prefix, owner_prefix)).fetchall()
+
     def session(self, task_id):
         row = self.db.execute("SELECT session FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         return IntentSession.model_validate_json(row["session"])

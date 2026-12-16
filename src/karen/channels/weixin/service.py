@@ -46,7 +46,9 @@ class WeixinChannel:
                 agent, credentials.account_id, credentials.owner_id,
                 source_lookup=store.input_by_id,
             )
-        self.interaction = TaskInteraction(self.manager, self.session, routing_agent=agent)
+        self.interaction = TaskInteraction(
+            self.manager, self.session, routing_agent=agent, shared_tasks=self.shared_tasks,
+        )
         self.schedules = (ScheduledTasks(
             root_dir=store.root / "schedules", manager=self.manager, session=self.session,
             model=schedule_model, submit=self.submit_scheduled,
@@ -265,7 +267,7 @@ class WeixinChannel:
                             self.session = cancelled.session.new_request() if cancelled.closed else cancelled.session
                     origin = self.interaction.submitted_source
                     pending = self.interaction.pending
-                    retained = (self.shared_tasks and pending is not None
+                    retained = ((self.shared_tasks or self.interaction.historical_pending) and pending is not None
                                 and pending[2] is not None and pending[2]["id"] == row["id"])
                     if retained or (origin is not None and origin["id"] == row["id"]):
                         self.store.notice(row, response)

@@ -22,6 +22,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    PrivateAttr,
     StringConstraints,
     ValidationError,
     field_validator,
@@ -29,11 +30,12 @@ from pydantic import (
 )
 from tzlocal import get_localzone_name
 
-from ..context.contracts import recall_decision_context
+from ..context.contracts import MATCHING_EXCERPT_BYTES, decision_excerpt, recall_decision_context
 from ..message import messages
 from ..observability import Observer
 from ..prompt.prompts import RESPONSE_INSTRUCTION
 from . import prompts as prompt_text
+from .ownership import project_task_ownership
 from .prompts import (
     CLARITY_REVIEW_INSTRUCTION,
     CLARITY_SYSTEM_INSTRUCTION,
@@ -110,6 +112,15 @@ class GoalDraft(IntentContract):
 
 
 class InputRouting(IntentContract):
+    # An index validated against this request's visible task history, not a
+    # durable routing rule, task ID, or authorization.
+    _task_answer_index: int | None = PrivateAttr(default=None)
+    _historical_answer_indices: tuple[int, ...] = PrivateAttr(default=())
+
+    @property
+    def task_answer_index(self) -> int | None:
+        return self._task_answer_index
+
     input_types: list[
         Literal["information", "conversation", "question", "task_request", "task_control"]
     ] = Field(min_length=1)
@@ -161,6 +172,56 @@ class InputRouting(IntentContract):
             raise ValueError("No task context is available to continue")
         if self.handling == "cancel" and not session.questions:
             raise ValueError("No pending task is available to cancel")
+
+
+class FocusedRoutingCandidate(InputRouting):
+    selected_answer_index: int | None = Field(
+        default=None, ge=1, alias="task_answer_index",
+        description="Index of one clearly referenced assistant message in pending_task.messages; null otherwise.",
+    )
+
+
+class UnassignedRoutingCandidate(InputRouting):
+    recent_followup: Literal["none", "answer", "lookup"] = "none"
+
+    @model_validator(mode="after")
+    def check_followup(self):
+        if self.recent_followup == "none":
+            return self
+        if self.task_relation != "new":
+            raise ValueError("A conversation follow-up cannot target a waiting task")
+        if self.recent_followup == "answer" and not self.conversation_answer:
+            raise ValueError("A chat follow-up needs a direct answer")
+        if self.recent_followup == "lookup" and (
+            self.handling != "assess" or self.input_types != ["task_request"]
+            or self.schedule_reminder or self.weixin_message is not None
+        ):
+            raise ValueError("A conversation lookup must only request external information")
+        return self
+
+
+class HistoricalRoutingCandidate(UnassignedRoutingCandidate):
+    history_owner: int | None = Field(ge=1, le=3)
+    history_ambiguous: bool
+    history_answer_indices: list[int] = Field(max_length=3)
+    history_basis: Literal["direct", "scope"] | None = Field(
+        default=None, description="Why the selected historical task applies; null when none is selected.",
+    )
+    history_rejected_choice: int | None = Field(default=None, ge=1, le=3)
+    history_rejection: Literal["different_object", "different_scope", "insufficient_evidence"] | None = None
+
+
+    @model_validator(mode="after")
+    def check_history_decision(self):
+        indices = self.history_answer_indices
+        if self.history_owner is None and (indices or self.history_basis is not None):
+            raise ValueError("An unselected task cannot supply anchors or an ownership basis")
+        if self.history_owner is not None and (
+            self.history_ambiguous or self.recent_followup != "none" or self.task_relation != "continue"
+            or self.handling == "cancel" or not indices or len(set(indices)) != len(indices)
+        ):
+            raise ValueError("A recovered task must be unambiguous and have distinct anchors")
+        return self
 
 
 class RewriteRoutingCandidate(InputRouting):
@@ -777,12 +838,58 @@ class IntentRecognizer:
             )
         return result
 
+    async def classify_history(self, user_input, candidates, recent_conversation, waiting_tasks):
+        contract = HistoricalRoutingCandidate
+        schema = contract.model_json_schema()
+        schema["properties"]["conversation_answer"].pop("default", None)
+        schema["required"].append("conversation_answer")
+        schema["properties"]["recent_followup"].pop("default", None)
+        schema["required"].append("recent_followup")
+        schema["properties"]["history_basis"].pop("default", None)
+        schema["required"].append("history_basis")
+        for field in ("history_rejected_choice", "history_rejection"):
+            schema["properties"][field].pop("default", None)
+            schema["required"].append(field)
+        with self.observer.span("intent.history_owner"):
+            request = ModelRequest(
+                role="intent_router",
+                system_instruction=prompt_text.HISTORICAL_ROUTING_SYSTEM_INSTRUCTION + (
+                    prompt_text.CAPABILITY_ROUTING_INSTRUCTION if self.capabilities is not None else ""
+                ) + (
+                    prompt_text.BOUND_WEIXIN_ROUTING_INSTRUCTION if self.bound_weixin_delivery else ""
+                ),
+                task_instruction=prompt_text.HISTORICAL_TASK_OWNERSHIP_INSTRUCTION,
+                input_data={
+                    "text": user_input,
+                    **({"bound_weixin_delivery": True} if self.bound_weixin_delivery else {}),
+                    **({"capability_inventory_available": True} if self.capabilities is not None else {}),
+                    "historical_candidates": candidates,
+                    "recent_conversation": [
+                        {"role": m.role, "content": decision_excerpt(m.content, 640)}
+                        for m in recent_conversation[-2:]
+                    ],
+                    "waiting_tasks": waiting_tasks,
+                },
+                output_schema=schema,
+            )
+            return await self._validated(request, contract)
+
+    async def classify_ownerless(self, session, user_input, **options):
+        return await self.classify(session, user_input, ownerless=True, **options)
+
     async def classify(
         self, session: IntentSession, user_input: str, *, memory_context: dict | None = None,
         waiting_tasks: list[dict] | None = None, allow_text_rewrite: bool = False,
+        recent_conversation: tuple[Message, ...] = (), ownerless: bool = False,
     ) -> InputRouting:
         message = Message(role="user", content=user_input)
         pending = bool(session.messages or session.questions)
+        latest_exchange = (
+            [len(session.messages) - 2, len(session.messages) - 1]
+            if session.completed and not waiting_tasks and len(session.messages) >= 2
+            and tuple(m.role for m in session.messages[-2:]) == ("user", "assistant")
+            else None
+        )
         can_consider_rewrite = (
             allow_text_rewrite and self.text_fast_path != "off"
             and not waiting_tasks and memory_context is None
@@ -790,34 +897,65 @@ class IntentRecognizer:
             and session.goal is None and len(session.messages) >= 2
             and session.messages[-1].role == "assistant"
         )
-        contract = RewriteRoutingCandidate if can_consider_rewrite else InputRouting
+        compare_recent = (
+            bool(waiting_tasks) and len(recent_conversation) == 2
+            and tuple(m.role for m in recent_conversation) == ("user", "assistant")
+        )
+        focused = not ownerless and latest_exchange is not None and not can_consider_rewrite
+        evidence = project_task_ownership(session.messages, user_input) if focused else None
+        candidates = evidence.candidate_answer_indices if evidence is not None else []
+        contract = (UnassignedRoutingCandidate if compare_recent else
+                    RewriteRoutingCandidate if can_consider_rewrite else
+                    FocusedRoutingCandidate if focused else InputRouting)
         output_schema = contract.model_json_schema()
         if can_consider_rewrite:
             output_schema["properties"]["conversation_rewrite"].pop("default", None)
             output_schema.setdefault("required", []).append("conversation_rewrite")
+        if compare_recent:
+            output_schema["properties"]["recent_followup"].pop("default", None)
+            output_schema.setdefault("required", []).append("recent_followup")
+        if focused:
+            output_schema["properties"]["task_answer_index"].pop("default", None)
+            output_schema.setdefault("required", []).append("task_answer_index")
         # Ask the provider for an explicit decision, but keep the runtime default
         # conservative for older or incomplete structured responses.
         output_schema["properties"]["conversation_answer"].pop("default", None)
         output_schema.setdefault("required", []).append("conversation_answer")
         with self.observer.span("intent.classify"):
+            if evidence is not None and evidence.focused_answer_indices:
+                self.observer.emit("task.ownership_evidence", data={
+                    "focused_answer_indices": evidence.focused_answer_indices,
+                    "excerpt_bytes_per_answer": MATCHING_EXCERPT_BYTES,
+                })
             request = ModelRequest(
                 role="intent_router",
-                system_instruction=ROUTING_INSTRUCTION + (
+                system_instruction=(
+                    prompt_text.HISTORICAL_ROUTING_SYSTEM_INSTRUCTION if ownerless else ROUTING_INSTRUCTION
+                ) + (
                     prompt_text.CAPABILITY_ROUTING_INSTRUCTION if self.capabilities is not None else ""
                 ) + (
                     prompt_text.BOUND_WEIXIN_ROUTING_INSTRUCTION if self.bound_weixin_delivery else ""
                 ),
                 task_instruction=(
                     prompt_text.ROUTING_TASK_INSTRUCTION
-                    + (prompt_text.UNASSIGNED_INPUT_ROUTING_INSTRUCTION if waiting_tasks else "")
+                    + (prompt_text.OWNERLESS_CHOICE_INSTRUCTION if ownerless else
+                       prompt_text.UNASSIGNED_INPUT_ROUTING_INSTRUCTION if waiting_tasks else "")
                     + (prompt_text.TEXT_REWRITE_ROUTING_INSTRUCTION if can_consider_rewrite else "")
+                    + (prompt_text.RECENT_CONVERSATION_ROUTING_INSTRUCTION if compare_recent else "")
+                    + (prompt_text.FOCUSED_RESULT_FOLLOWUP_INSTRUCTION if focused else "")
                 ),
                 input_data={
                     "text": message.content,
                     **({"bound_weixin_delivery": True} if self.bound_weixin_delivery else {}),
                     **({"capability_inventory_available": True} if self.capabilities is not None else {}),
                     "pending_task": {
-                        "messages": [m.model_dump(mode="json") for m in session.messages],
+                        "messages": evidence.messages if evidence is not None else [
+                            {"role": m.role, "content": decision_excerpt(m.content, MATCHING_EXCERPT_BYTES)
+                             if m.role == "assistant" else m.content}
+                            for m in session.messages
+                        ],
+                        **({"latest_exchange_indices": latest_exchange,
+                            "candidate_answer_indices": candidates} if focused else {}),
                         "questions": list(session.questions),
                         "clarification_items": [item.model_dump(mode="json")
                                                 for item in session.clarification_items],
@@ -826,17 +964,36 @@ class IntentRecognizer:
                     else None,
                     **({"waiting_tasks": [
                         {"title": task["title"], "questions": [
-                            question if len(question) <= 512 else question[:512] + "… [truncated]"
+                            decision_excerpt(question, MATCHING_EXCERPT_BYTES)
                             for question in task["questions"]
                         ]}
                         for task in waiting_tasks
                     ]} if waiting_tasks else {}),
+                    **({"recent_conversation": [
+                        {"role": m.role, "content": decision_excerpt(m.content, 768)}
+                        for m in recent_conversation
+                    ]} if compare_recent else {}),
                     **({"memory": memory_context} if memory_context is not None else {}),
                 },
                 output_schema=output_schema,
             )
             classified = await self._validated(request, contract)
             routing = classified
+            if focused:
+                routing = InputRouting.model_validate(classified.model_dump(exclude={"selected_answer_index"}))
+                index = classified.selected_answer_index
+                if routing.task_relation == "continue" and index is not None:
+                    # Indices refer to the original task history. Suggestions
+                    # aren't exhaustive; a valid visible pair is acceptable.
+                    if index < len(session.messages) and tuple(
+                        m.role for m in session.messages[index - 1:index + 1]
+                    ) == ("user", "assistant"):
+                        routing._task_answer_index = index
+                    self.observer.emit("task.followup_context", data={
+                        "selected_answer_index": routing.task_answer_index,
+                        "candidate_answer_indices": candidates,
+                        "latest_answer_index": latest_exchange[-1],
+                    })
             if can_consider_rewrite:
                 routing = InputRouting.model_validate(classified.model_dump(exclude={"conversation_rewrite"}))
                 candidate = (
@@ -1115,7 +1272,8 @@ class IntentRecognizer:
     ) -> IntentSession:
         routing.check_session(session)
         if session.completed or (session.messages and routing.task_relation == "new"):
-            session = session.new_request().model_copy(update={"reference_time_utc": received_at})
+            base = session.next_turn() if routing.task_relation == "continue" else session.new_request()
+            session = base.model_copy(update={"reference_time_utc": received_at})
         return session.anchor_time().model_copy(
             deep=True, update={"routing": routing.model_copy(deep=True)}
         )
@@ -1231,10 +1389,26 @@ class IntentRecognizer:
         }
 
     @staticmethod
+    def _messages_for_turn(session: IntentSession) -> tuple[Message, ...]:
+        index = session.routing.task_answer_index
+        history = session.messages
+        indices = session.routing._historical_answer_indices
+        if (indices and not session.clarification_items and history
+                and history[-1].role == "user" and all(
+                    0 < i < len(history) - 1 and tuple(m.role for m in history[i-1:i+1])
+                    == ("user", "assistant") for i in indices)):
+            return (*(m for i in indices for m in history[i-1:i+1]), history[-1])
+        if (index is not None and 0 < index < len(history) - 1
+                and not session.clarification_items and history[-1].role == "user"
+                and tuple(m.role for m in history[index - 1:index + 1]) == ("user", "assistant")):
+            return (*history[index - 1:index + 1], history[-1])
+        return history
+
+    @staticmethod
     def _model_inputs(state: IntentState) -> dict:
         session = state["session"]
         inputs = {
-            "messages": [m.model_dump(mode="json") for m in session.messages],
+            "messages": [m.model_dump(mode="json") for m in IntentRecognizer._messages_for_turn(session)],
             "user_context": session.model_dump(mode="json")["user_context"],
             "timezone": session.timezone,
             "time_context": session.time_context(),
@@ -1449,7 +1623,7 @@ class IntentRecognizer:
             "supporting_facts": draft.supporting_facts,
             "evidence_coverage": [use.model_dump(mode="json") for use in draft.evidence_coverage],
             "user_context": session.user_context,
-            "conversation": [m.model_dump(mode="json") for m in session.messages],
+            "conversation": [m.model_dump(mode="json") for m in IntentRecognizer._messages_for_turn(session)],
             "clarification_items": [item.model_dump(mode="json")
                                     for item in session.clarification_items],
         }

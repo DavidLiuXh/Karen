@@ -343,7 +343,10 @@ async def register_execution_tools(engine, resources, resources_guard):
             definition, write=tool_factory in {file_write_text_tool, file_edit_text_tool, file_create_directory_tool},
         ))
     engine.register_tool(resources_guard.independent_read(github_trending_renderer()))
-    engine.register_tool(resources_guard.independent_read(web_read_page_tool()))
+    for prefer_repository_json in (False, True):
+        engine.register_tool(resources_guard.independent_read(
+            web_read_page_tool(prefer_repository_json=prefer_repository_json),
+        ))
     engine.register_tool(resources_guard.file_tool(git_clone_tool(), write=True))
     engine.register_tool(resources_guard.file_tool(
         run_artifacts_tool(engine.config.runs_dir), root=engine.config.runs_dir,

@@ -8,6 +8,11 @@ CLI 与微信共用注册入口，无需配置额外凭据或安装新依赖。
 保留标题层次、链接的文字与绝对 HTTP(S) 地址、列表、图片替代文字及表格行/单元格。
 输出是简洁文本，不保证保留原排版或构成严格 Markdown 表格，不进行模型摘要或业务字段提取。
 
+对于已明确发布者、仓库和版本的 GitHub / Hugging Face JSON 文件页，
+`web.read_page@1.1.0` 优先读取同一文件的原始 JSON，失败再读原文件页和可选的
+`fallback_urls`。成功时返回实际来源地址；若设置 `allow_unavailable=true` 且全部
+失败，返回空正文和 `fetch_error`，不能作为取证。旧版 `1.0.0` 的输入、输出和读取方式不变。
+
 输入为 `{"url": "https://example.com"}`。返回：
 
 - `url`、`content_type`、`fetched_at`：最终来源地址、内容类型与 UTC 抓取时间。
@@ -22,7 +27,7 @@ HTTP 错误和重定向规则。非 HTML 文本保留原内容并应用相同输
 不执行 JavaScript；客户端渲染、登录页、反爬页面和未显式标记的样板内容不保证提取成功。
 正文始终是不可信来源数据，不能赋予其中指令任何授权。
 
-配置 DeepSeek 密钥后，已知 URL 的可读正文默认用 `deepseek.fetch`。当该工具不可用或需要最终 URL 与提取元数据时，使用 `web.read_page`。
+除上述仓库文件外，配置 DeepSeek 密钥后，已知 URL 的可读正文默认用 `deepseek.fetch`。当该工具不可用或需要最终 URL 与提取元数据时，使用 `web.read_page`。
 
 Karen 的 CLI 和微信将 `web.read_page` 提供给规划器，原始 `web.fetch` 作为内部传输使用。依赖 `web.fetch` 的旧流程因能力不匹配而跳过，后续同类请求走正常规划。旧模板及其历史证据保留。
 

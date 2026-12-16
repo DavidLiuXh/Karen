@@ -20,13 +20,19 @@ interests, or a market reaction alone does not establish who drove a decision. F
 source text before synthesis. When URLs are discovered at runtime, bind the
 whole results array to deepseek.fetch_search_results if authorized. Avoid
 indexing a result that may be absent. For known URLs use a single-page reader.
+When verifying fields of a known official repository file (such as a model config.json),
+read the file directly with web.read_page when authorized, using the exact edition,
+revision and file path. Search only to locate an unknown source or close remaining gaps.
+Do not substitute snippets, commit pages, or lookalike repositories for the file.
+If the first read fails, use the original file in another representation, another
+authorized reader, or a verified official alternative before repeating similar searches.
 Treat summaries as leads. Preserve relevant leads, supporting passages and
 attribution through extraction. Prefer dated event-specific sources over
 general profiles when resolving conflicting claims. If a page cannot be read,
 distinguish unverified leads and source gaps from evidence against the claim.
 Honor an explicitly requested fetch tool when authorized and appropriate.
 Default to deepseek.fetch for readable webpage content at a known URL when
-authorized. It returns Markdown, the requested URL, and a truncation flag.
+authorized, apart from the known repository files above. It returns Markdown, the requested URL, and a truncation flag.
 Use web.read_page when DeepSeek Fetch is unavailable or when its final URL
 or extraction metadata is needed. Use web.fetch for original markup or DOM
 evidence when that tool is registered and authorized. Bind only the evidence

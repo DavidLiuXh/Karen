@@ -7,12 +7,14 @@ from datetime import UTC, datetime, timedelta
 from dynamic_graph.models.client import ModelCallError
 
 from ..context.contracts import decision_excerpt
+from ..intent.ownership import project_task_ownership
 from ..intent.recognizer import InputRouting, Message, UnassignedRoutingCandidate
 from ..message import messages
 from .addressing import task_reference_ids
 from .exact_save import ExactSave, exact_save
 from .historical import history_reference, implicit_task_evidence, implicit_topic_cues, matching_answers
-from .ownership import adjudicate, recall_exchanges, search_for
+from .ownership import adjudicate, recall_exchanges, recall_short_exchanges, search_for
+from .ownership_decision import Candidate, decide
 from .storage import TaskStorageError
 
 MAX_UNASSIGNED_WAITING_TASKS = 8
@@ -71,19 +73,19 @@ class TaskInteraction:
         return "\n".join([messages.TASK_HISTORY_CHOOSE if lines else messages.TASK_HISTORY_NOT_FOUND, *lines])
 
     async def _recover_history(self, agent, text, received_at, source, *, recent_reply=None,
-                               compare_only=False):
+                               compare_only=False, grounded=False):
         ref = history_reference(text)
         if (self.shared_tasks or self.manager.store is None or self.pending is not None
                 or self.explicit_focus or (compare_only and (not ref or not ref.strong))):
             return None
-        # Widen candidate discovery for ownerless turns only. A focused turn
-        # still requires an explicit reference to switch away from its task.
-        classify_history = getattr(getattr(agent, "intent", None), "classify_history", None)
-        eligible = ref is None and self.focus is None and callable(classify_history)
+        classify_history = getattr(getattr(agent, "intent", None),
+                                   "classify_ownership" if grounded else "classify_history", None)
+        eligible = ref is None and (grounded or self.focus is None) and callable(classify_history)
         mode = os.getenv("KAREN_TASK_OWNERSHIP", "shadow").strip().lower() if eligible else "off"
         cues = implicit_topic_cues(text) if eligible and mode != "on" else {}
         search = search_for(text) if eligible and mode in ("shadow", "on") else None
-        if ref is None and not cues and not (search and (search.cues or search.subject)):
+        if (ref is None and not cues and not (search and (search.cues or search.subject))
+                and not (eligible and (self.focus is not None or (grounded and 4 <= len(text.strip()) <= 192)))):
             return None
         if ref is not None and recent_reply is not None and (
             not ref.strong or ref.matches("\n".join(
@@ -97,7 +99,7 @@ class TaskInteraction:
             rows = self.manager.historical_candidates(self.session, source, received_at - timedelta(days=30))
             if rows == ():  # No verified channel scope.
                 return None
-            found, similar, implicit, proposed = [], [], [], []
+            found, similar, implicit, proposed, ready = [], [], [], [], []
             current = self.focus
             for row in rows:
                 task = self.manager.tasks.get(row["task_id"])
@@ -110,6 +112,8 @@ class TaskInteraction:
                         or cached.user_context.get("reply_channel") != self.session.user_context.get("reply_channel")):
                     continue
                 if ref is None:
+                    if grounded:
+                        ready.append((row, task, cached))
                     if cues:
                         score, evidence = implicit_task_evidence(cues, cached, query=text)
                         if evidence:
@@ -136,10 +140,37 @@ class TaskInteraction:
                             "legacy": ids(implicit), "proposed": ids(proposed),
                         })
                 active = proposed if mode == "on" else implicit
+                if grounded and not active:
+                    active = [(score, row, task, cached, evidence) for row, task, cached in ready
+                              for score, evidence in (recall_short_exchanges(text, cached),) if evidence]
+                if grounded and current is not None:
+                    focused = self.manager.tasks.get(current)
+                    if focused is None or focused.closed or focused.state != "completed" or focused.save_failed:
+                        return None
+                    cached = self.manager.session_for(focused)
+                    if any(cached.user_context.get(k) != self.session.user_context.get(k)
+                           for k in ("project_id", "reply_channel")):
+                        return None
+                    projected = project_task_ownership(cached.messages, text)
+                    indices = projected.candidate_answer_indices
+                    if not indices:
+                        return None
+                    # Include the latest exchange and up to two relevant older ones.
+                    indices = list(dict.fromkeys([indices[-1], *indices]))[:3]
+                    evidence = [{"answer_index": i, "question": projected.messages[i-1]["content"],
+                                 "answer": projected.messages[i]["content"]} for i in sorted(indices)
+                                if projected.messages[i-1]["role"] == "user"]
+                    if not evidence:
+                        return None
+                    score = next((score for score, row, *_ in active if row["task_id"] == current), 0)
+                    active = [(score, {"task_id": current, "turn_no": focused.turn_count,
+                                       "title": focused.title}, focused, cached, evidence),
+                              *(r for r in active if r[1]["task_id"] != current)]
                 if not active:
                     return None
                 return await self._select_history_owner(
                     classify_history, text, received_at, source, active,
+                    grounded=grounded, focus_snapshot=current,
                 )
             if len(found) > 1:
                 return self._choose_history(text, received_at, source, [row for row, *_ in found])
@@ -171,10 +202,13 @@ class TaskInteraction:
             return self.accept(text, received_at=received_at, source=source, routing=decision,
                                historical_task_id=old_task.task_id)
         except (ModelCallError, OSError, sqlite3.Error, TaskStorageError, ValueError, TimeoutError):
-            return self._choose_history(text, received_at, source, []) if ref and ref.strong else None
+            return self._choose_history(text, received_at, source, []) if grounded or (ref and ref.strong) else None
 
-    async def _select_history_owner(self, classify, text, received_at, source, implicit):
-        ranked = sorted(implicit, key=lambda record: -record[0])
+    async def _select_history_owner(self, classify, text, received_at, source, implicit, *,
+                                    grounded=False, focus_snapshot=None):
+        ranked = sorted(implicit, key=lambda record: (
+            not (grounded and record[1]["task_id"] == focus_snapshot), -record[0],
+        ))
         displayed = ranked[:MAX_IMPLICIT_HISTORY_TASKS]
         slate = [{"choice": i, "title": decision_excerpt(row["title"], 256), "exchanges": evidence}
                  for i, (_, row, _, _, evidence) in enumerate(displayed, start=1)]
@@ -193,17 +227,32 @@ class TaskInteraction:
                             "questions": [decision_excerpt(q, 256) for q in session.questions[:2]]})
             if len(waiting) == MAX_UNASSIGNED_WAITING_TASKS:
                 break
-        decision = await classify(text, slate, self.conversation.messages, waiting)
+        options = {"focused_choice": next(
+            (entry["choice"] for entry, (_, row, *_) in zip(slate, displayed, strict=True)
+             if row["task_id"] == focus_snapshot), None,
+        )} if grounded else {}
+        decision = await classify(text, slate, self.conversation.messages, waiting, **options)
         if self.pending is not None:
             return messages.TASK_SELECT_PENDING
-        if self.focus is not None:
+        if self.focus != focus_snapshot or (grounded and self.explicit_focus):
             return self._choose_history(text, received_at, source, [])
         candidates = [row for _, row, *_ in ranked]
-        result = adjudicate(
-            decision, [(score, {e["answer_index"] for e in evidence})
-                       for score, _, _, _, evidence in displayed],
-            ranked[len(displayed)][0] if len(ranked) > len(displayed) else None,
-        )
+        hidden_score = max((r[0] for r in ranked[len(displayed):]), default=None)
+        if grounded:
+            result = decide(decision, text, [
+                Candidate(row["task_id"], score, tuple(evidence), session.messages)
+                for score, row, _, session, evidence in displayed
+            ], hidden_score)
+            self.manager.observer.emit("task.ownership_decision", data={
+                "outcome": result.outcome, "basis": result.reason, "focus": focus_snapshot,
+                "shown_task_ids": [r[1]["task_id"] for r in displayed],
+                "nominated_choice": decision.history_owner,
+                "task_id": displayed[result.slot][1]["task_id"] if result.slot is not None else None,
+                "answer_indices": result.answer_indices,
+            })
+        else:
+            result = adjudicate(decision, [(score, {e["answer_index"] for e in evidence})
+                                           for score, _, _, _, evidence in displayed], hidden_score)
         if result.outcome == "clarify":
             return self._choose_history(text, received_at, source, candidates)
         if result.outcome == "independent":
@@ -223,16 +272,16 @@ class TaskInteraction:
                 # The historical decision also completed normal input routing.
                 # Only validated no-owner decisions can be reused.
                 return UnassignedRoutingCandidate.model_validate(decision.model_dump(exclude={
-                    "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection",
+                    "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "history_connections",
                 }))
-            return None
+            return self._choose_history(text, received_at, source, candidates) if grounded else None
         _, row, task, session, _ = displayed[result.slot]
         indices = result.answer_indices
         if (task.closed or task.state != "completed" or task.turn_count != row["turn_no"]
                 or self.manager.session_for(task) is not session):
             return self._choose_history(text, received_at, source, [])
         routing = InputRouting.model_validate(decision.model_dump(exclude={
-            "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "recent_followup",
+            "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "history_connections", "recent_followup",
         }))
         routing._task_answer_index = indices[0]
         routing._historical_answer_indices = indices
@@ -274,6 +323,24 @@ class TaskInteraction:
                 save = exact_save(text, latest=latest, prior=prior)
                 if save is not None and agent.supports_exact_save():
                     return self.accept(text, received_at=received_at, source=source, routing=save)
+        recovered = None
+        grounded = (
+            unaddressed and self.manager.store is not None and not self.shared_tasks
+            and not self.explicit_focus and history_reference(text) is None
+            and os.getenv("KAREN_OWNERSHIP_DECISION", "off").strip().lower() == "on"
+            and callable(getattr(getattr(agent, "intent", None), "classify_ownership", None))
+        )
+        if grounded and (self.focus is None or (
+            self.focus in self.manager.tasks and self.manager.tasks[self.focus].state == "completed"
+            and not self.manager.tasks[self.focus].closed
+        )):
+            recovered = await self._recover_history(
+                agent, text, received_at, source, recent_reply=latest_direct, grounded=True,
+            )
+            if isinstance(recovered, UnassignedRoutingCandidate):
+                self.focus = None
+            elif recovered is not None:
+                return recovered
         if unaddressed and self.focus is not None and not self.explicit_focus:
             task = self.manager.tasks[self.focus]
             competing_reply = task.state == "waiting" and any(
@@ -308,9 +375,10 @@ class TaskInteraction:
                         return await self._answer_conversation(agent, self.session.new_request(), text, routing, received_at)
                     return self.accept("/new " + text, received_at=received_at, source=source, routing=routing)
         if unaddressed and self.focus is None:
-            recovered = await self._recover_history(
-                agent, text, received_at, source, recent_reply=latest_direct,
-            )
+            if recovered is None and not grounded:
+                recovered = await self._recover_history(
+                    agent, text, received_at, source, recent_reply=latest_direct,
+                )
             reuse = isinstance(recovered, UnassignedRoutingCandidate)
             if recovered is not None and not reuse:
                 return recovered

@@ -130,5 +130,77 @@
     "handling": "respond",
     "direct": true,
     "anchor": null
+  },
+  {
+    "id": "researcher-same-research-scope",
+    "history": [
+      [
+        "林教授如何解释河口湿地的泥沙变化？",
+        "林教授在专著中用长期实测区分潮汐输沙与上游来沙，修正了早期模型。"
+      ],
+      [
+        "这类湿地的监测站一般布在哪里？",
+        "沿主要水道与潮滩分层布设。"
+      ]
+    ],
+    "text": "林教授在河口湿地研究中有什么地位？主要贡献是什么？请核对公开资料。",
+    "relation": "continue",
+    "handling": "assess",
+    "direct": false,
+    "anchor": 1
+  },
+  {
+    "id": "same-person-different-domain",
+    "history": [
+      [
+        "玛丽·居里如何分离镭？",
+        "居里用反复结晶富集氯化镭。"
+      ],
+      [
+        "她如何测出样品的放射性？",
+        "用静电计测空气电离。"
+      ]
+    ],
+    "text": "玛丽·居里的子女叫什么名字？",
+    "relation": "new",
+    "handling": "respond",
+    "direct": true,
+    "anchor": null
+  },
+  {
+    "id": "same-domain-new-angle",
+    "history": [
+      [
+        "研究 Raft 日志复制时，快照和日志截断如何配合？",
+        "Raft 用快照保存状态并截断已经应用的日志；落后太多的节点用 InstallSnapshot 追赶。"
+      ],
+      [
+        "节点宕机重启后如何找回当前任期？",
+        "任期写在持久化的元数据里。"
+      ]
+    ],
+    "text": "Raft 快照机制主要有哪些性能取舍？",
+    "relation": "continue",
+    "handling": "respond",
+    "direct": true,
+    "anchor": 1
+  },
+  {
+    "id": "incidental-name",
+    "history": [
+      [
+        "比较 Raft 和 Paxos 的领导者选举。",
+        "Raft 选举由投票推进。可用 Kafka 做实验，但这里不讨论 Kafka 架构。"
+      ],
+      [
+        "如何查看选举日志？",
+        "用日志查看任期和投票。"
+      ]
+    ],
+    "text": "Kafka 的消费者组如何分配分区？",
+    "relation": "new",
+    "handling": "respond",
+    "direct": true,
+    "anchor": null
   }
 ]

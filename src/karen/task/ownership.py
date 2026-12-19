@@ -96,6 +96,42 @@ def recall_exchanges(search, session):
     return score, sorted((e for _, e in exhibits), key=lambda e: e["answer_index"])
 
 
+def recall_short_exchanges(text, session):
+    """Conservative fallback for two short, separate shared CJK spans.
+
+    This is a candidate hint only, used when the existing selector yields
+    nothing. A single shared term never admits a task.
+    """
+    if not 4 <= len(text.strip()) <= 192:
+        return 0, []
+    spans = [(m.start(), m.group(1)) for m in re.finditer(r"(?=([\u3400-\u9fff]{2}))", text)]
+    exhibits = []
+    for i in range(max(1, len(session.messages) - 24), len(session.messages)):
+        q, a = session.messages[i-1:i+1]
+        if (q.role, a.role) != ("user", "assistant"):
+            continue
+        prose = narrative(a.content)
+        combined = q.content + "\n" + prose
+        hits = [(pos, term, combined.find(term)) for pos, term in spans if term in combined]
+        terms = {
+            hit[1] for hit in hits if any(
+                abs(hit[0] - other[0]) >= 2 and abs(hit[2] - other[2]) >= 2 and hit[1] != other[1]
+                for other in hits
+            )
+        }
+        if not terms or len(terms) < 2:
+            continue
+        cues = dict.fromkeys(sorted(terms), 4)
+        exhibits.append((len(terms), {"answer_index": i,
+            "question": passage_excerpt(q.content, cues, text, limit=_LIMIT),
+            "answer": passage_excerpt(prose, cues, text, limit=_LIMIT),
+        }))
+    exhibits = sorted(exhibits, key=lambda e: (-e[0], -e[1]["answer_index"]))[:3]
+    return max((score for score, _ in exhibits), default=0), [
+        e for _, e in sorted(exhibits, key=lambda x: x[1]["answer_index"])
+    ]
+
+
 @dataclass(frozen=True)
 class Ownership:
     outcome: Literal["attach", "clarify", "independent"]
@@ -121,8 +157,11 @@ def adjudicate(decision, visible, hidden_score=None):
     if decision.schedule_reminder or decision.capability_question or decision.weixin_message:
         return Ownership("independent", "separate_action")
     if decision.history_basis == "scope":
-        if (decision.handling != "respond" or decision.input_types != ["question"]
-                or not decision.conversation_answer):
+        read_only_question = decision.input_types == ["question"] and (
+            (decision.handling == "respond" and decision.conversation_answer)
+            or (decision.handling == "assess" and not decision.conversation_answer)
+        )
+        if not read_only_question:
             return Ownership("independent", "scope_requires_conceptual_question")
         return Ownership("attach", "scope_confirmed", owner - 1, indices)
     return Ownership("attach", "evidence_confirmed", owner - 1, indices)

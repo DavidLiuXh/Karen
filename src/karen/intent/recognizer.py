@@ -224,6 +224,16 @@ class HistoricalRoutingCandidate(UnassignedRoutingCandidate):
         return self
 
 
+class OwnershipConnection(IntentContract):
+    answer_index: int = Field(ge=1)
+    input_quote: str = Field(min_length=2, max_length=120)
+    prior_quote: str = Field(min_length=2, max_length=240)
+
+
+class GroundedOwnershipCandidate(HistoricalRoutingCandidate):
+    history_connections: list[OwnershipConnection] = Field(max_length=3)
+
+
 class RewriteRoutingCandidate(InputRouting):
     conversation_rewrite: bool = False
 
@@ -838,8 +848,14 @@ class IntentRecognizer:
             )
         return result
 
-    async def classify_history(self, user_input, candidates, recent_conversation, waiting_tasks):
-        contract = HistoricalRoutingCandidate
+    async def classify_ownership(self, user_input, candidates, recent_conversation, waiting_tasks,
+                                 *, focused_choice=None):
+        return await self.classify_history(user_input, candidates, recent_conversation, waiting_tasks,
+                                           grounded=True, focused_choice=focused_choice)
+
+    async def classify_history(self, user_input, candidates, recent_conversation, waiting_tasks,
+                               *, grounded=False, focused_choice=None):
+        contract = GroundedOwnershipCandidate if grounded else HistoricalRoutingCandidate
         schema = contract.model_json_schema()
         schema["properties"]["conversation_answer"].pop("default", None)
         schema["required"].append("conversation_answer")
@@ -858,12 +874,15 @@ class IntentRecognizer:
                 ) + (
                     prompt_text.BOUND_WEIXIN_ROUTING_INSTRUCTION if self.bound_weixin_delivery else ""
                 ),
-                task_instruction=prompt_text.HISTORICAL_TASK_OWNERSHIP_INSTRUCTION,
+                task_instruction=prompt_text.HISTORICAL_TASK_OWNERSHIP_INSTRUCTION + (
+                    prompt_text.GROUNDED_OWNERSHIP_INSTRUCTION if grounded else ""
+                ),
                 input_data={
                     "text": user_input,
                     **({"bound_weixin_delivery": True} if self.bound_weixin_delivery else {}),
                     **({"capability_inventory_available": True} if self.capabilities is not None else {}),
                     "historical_candidates": candidates,
+                    **({"focused_choice": focused_choice} if grounded else {}),
                     "recent_conversation": [
                         {"role": m.role, "content": decision_excerpt(m.content, 640)}
                         for m in recent_conversation[-2:]

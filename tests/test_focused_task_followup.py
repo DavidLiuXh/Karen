@@ -141,3 +141,38 @@ async def test_explicit_use_wins_over_independent_route(tmp_path):
     finally:
         await manager.close()
         store.close()
+
+
+async def test_scoped_research_question_reuses_task_without_forcing_a_direct_answer(tmp_path, monkeypatch):
+    from intent_helpers import ClarityAwareModel
+    from karen.intent.prompts import TASK_OWNERSHIP_SCOPE_RULES
+
+    scope_route = {**route("continue", direct=False, index=1), "input_types": ["question"]}
+    objective = "核实龙山晚期各区域分期研究的主要争论"
+    question = "龙山晚期各区域分期研究的主要争论有哪些？"
+    model = ClarityAwareModel([
+        reply("fixture"), scope_route,
+        {"decision": {"outcome": "ready", "goal": {
+            "objective": objective, "success_criteria": ["可核对出处"],
+        }}},
+    ])
+    store, manager, task, ui = await focused(model, tmp_path)
+    planned = []
+
+    async def capture_execution(session, policy, token, task_id, turn_id, trace_id, workflow=None):
+        planned.append((task_id, session.goal))
+        raise AssertionError("execution boundary reached without external side effects")
+
+    monkeypatch.setattr(manager.agent, "_run_goal", capture_execution)
+    try:
+        await ui.accept_input(question)
+        await manager.drain()
+        assert ui.submitted_task_id == task.task_id and len(manager.tasks) == 1
+        assert list(store.history(task.task_id))[-1]["text"] == question
+        routers = [r for r in model.requests if r.role == "intent_router"]
+        assert len(routers) == 1
+        assert TASK_OWNERSHIP_SCOPE_RULES in routers[0].system_instruction
+        assert planned[0][0] == task.task_id and planned[0][1].objective == objective
+    finally:
+        await manager.close()
+        store.close()

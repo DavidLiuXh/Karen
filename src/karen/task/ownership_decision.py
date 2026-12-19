@@ -1,0 +1,49 @@
+"""Validate model-proposed task connections without routing or mutating tasks."""
+from dataclasses import dataclass
+
+from .ownership import Ownership, adjudicate
+
+
+@dataclass(frozen=True)
+class Candidate:
+    task_id: str
+    score: int
+    exchanges: tuple[dict, ...]
+    original: tuple
+
+
+def _verbatim(quote, *sources):
+    return sum(c.isalnum() for c in quote) >= 2 and any(quote in s for s in sources)
+
+
+def decide(decision, text, candidates: list[Candidate], hidden_score=None):
+    """Check the candidate, shown evidence and original pair, not semantic truth."""
+    visible = [(c.score, {e["answer_index"] for e in c.exchanges}) for c in candidates]
+    result = adjudicate(decision, visible, hidden_score)
+    if result.outcome != "attach":
+        if decision.history_owner is not None and result.reason in {
+            "unknown_candidate", "invalid_evidence",
+        }:
+            return Ownership("clarify", result.reason)
+        return result
+    if decision.history_basis not in ("direct", "scope"):
+        return Ownership("clarify", "missing_basis")
+    candidate = candidates[result.slot]
+    connections = decision.history_connections
+    if sorted(c.answer_index for c in connections) != list(result.answer_indices):
+        return Ownership("clarify", "missing_connection")
+    shown = {e["answer_index"]: e for e in candidate.exchanges}
+    for c in connections:
+        i = c.answer_index
+        if not 1 <= i < len(candidate.original):
+            return Ownership("clarify", "stale_connection")
+        q, a = candidate.original[i-1:i+1]
+        e = shown[i]
+        if (
+            (q.role, a.role) != ("user", "assistant")
+            or not _verbatim(c.input_quote, text)
+            or not _verbatim(c.prior_quote, e["question"], e["answer"])
+            or not _verbatim(c.prior_quote, q.content, a.content)
+        ):
+            return Ownership("clarify", "unverified_quote")
+    return result

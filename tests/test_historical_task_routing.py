@@ -765,6 +765,17 @@ async def test_scope_answers_new_angle_with_original_task_id(tmp_path):
         store.close()
 
 
+def test_scope_allows_evidence_lookup_as_question_without_inheriting_action():
+    from karen.task.ownership import adjudicate
+    from karen.intent.recognizer import HistoricalRoutingCandidate
+
+    raw = {**ownership(1, (1,), direct=False), "history_basis": "scope",
+           "input_types": ["question"]}
+    result = adjudicate(HistoricalRoutingCandidate.model_validate(raw), [(1, {1})])
+    assert result.outcome == "attach"
+    assert result.answer_indices == (1,)
+
+
 @pytest.mark.parametrize("params", [
     {"direct": False},
     {"direct": True, "conversation_answer": False},

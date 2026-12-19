@@ -250,6 +250,16 @@ handling=assess：任务请求、需要外部信息或操作的咨询、复杂�
 需要记忆召回或核对历史来源不等于需要任务规划；新方案、新资料查询或实际操作才使用 assess。
 """
 
+TASK_OWNERSHIP_SCOPE_RULES = """
+判断承接要看任务整体的目标和实质讨论过的对象，不要求紧接最后一轮、复用已有结论或沿用旧交付物。
+direct：追问、比较、核对或处理旧问答里的具体对象、结论或产物。
+scope：本轮从新角度询问任务已经明确纳入、且旧问答实质讨论过的对象，所问仍在该研究范围内。
+例如先研究某工程师对某类水坝设计的具体贡献，再问该工程师在这类水坝研究中的地位和主要成就，是范围承接；问其家庭、或碰巧提到的另一位工程师，不是。
+先看旧问答本身研究什么；仅有同名、同领域、举例、清单条目或顺带提及不算实质讨论。若本轮改问另一领域或独立目标，则用 new。
+范围承接适用于只读问答，包括需要查资料才能可靠作答的问题；判断归属后再选 respond 或 assess。不要仅凭范围推断文件、消息、提醒或其他有副作用操作的归属。
+"""
+
+
 ROUTING_CURRENT_TASK_RULES = """handling=cancel：仅当 questions 非空且用户明确取消本轮澄清，必须包含 task_control，task_relation=continue。
 pending_task 名称沿用既有协议，内容是当前任务问答；上一轮完成不表示整个任务结束。
 判断任务归属与本轮处理方式相互独立：追问、修改、整理同一目标用 continue；独立新目标用 new。
@@ -261,7 +271,7 @@ pending_task 名称沿用既有协议，内容是当前任务问答；上一轮�
 取消外部对象属于实际操作请求，使用 assess，不得误当作取消 Karen 待澄清任务。
 不声称已取消运行中的工作。pending_task 包含当前任务的历史问答，即使上一轮已经交付，也可以继续；执行中的取消由既有取消机制负责。
 若取消待澄清任务的同时提出独立新问题或新任务，用 new 并回应/评估新请求，不能 cancel 后丢掉新要求。
-有 pending_task 时，回答澄清、追问已有回答、调整同一目标、修改或整理已有产物均为 continue；
+有 pending_task 时，符合 direct 或 scope、回答澄清、调整同一目标、修改或整理已有产物均为 continue；
 无关新问题、普通交流或独立信息告知用 new，不自动补到旧任务里。补充也可以包含新的个人事实。
 """
 
@@ -270,7 +280,7 @@ reason 简短说明判断依据，不输出推理过程。严格按 schema 返�
 
 
 ROUTING_INSTRUCTION = (
-    ROUTING_INPUT_HEADER + ROUTING_HANDLING_RULES + ROUTING_CURRENT_TASK_RULES + ROUTING_OUTPUT_RULES
+    ROUTING_INPUT_HEADER + ROUTING_HANDLING_RULES + ROUTING_CURRENT_TASK_RULES + TASK_OWNERSHIP_SCOPE_RULES + ROUTING_OUTPUT_RULES
 )
 
 HISTORICAL_ROUTING_SYSTEM_INSTRUCTION = (
@@ -285,7 +295,7 @@ candidate_answer_indices 是可能相关的助手答复位置（从 0 开始）�
 摘录保留与本轮文字相关的原文片段；省略处不是反证。较早答复里已介绍的具体对象仍属于当前任务，不能因最近一轮转到其他子问题而忽略。
 检查更早的问答：本轮若在细问某条已给出的判断、区分上文引入的对象或处理已有结果，即使中间插入其他子请求，也用 continue。
 例如同一件事先解释某标准的各地版本，再处理附件，接着比较该标准两个地区的版本，是继续解释，不是继续处理附件。
-如果只是同领域的独立问题，没有沿用先前的对象、判断或结果，返回 new。相同词语不能证明承接。
+比较旧问题与答复，按 direct 或 scope 判断；不要只问「本轮是否用了旧结论」。指向范围内对象的新维度，也应继续。
 task_answer_index 是所指对象的来源位置，不是本轮答案的位置。继续旧任务且一条答复足以定位本轮所指，就填那条助手答复的位置，即使仍需外部查证或执行。没有唯一来源、确需多组共同定位，或是独立请求，才填 null。
 若几个不同对象都可能是所指、选错会影响答案或操作，用 continue、assess，让后续只问清楚所指对象，不猜测、不发起操作。
 已有安全明确的对象但还需核对可访问性或格式，仍是原任务内的操作；纯知识追问则可 conversation_answer=true。
@@ -531,7 +541,7 @@ CLARITY_ASSESSMENT_QUESTIONS_DESCRIPTION = '仅填写缺失后无法给出任何
 
 PENDING_QUESTION_REASON = '此前的必要问题尚未得到回答或撤销。'
 
-ROUTING_TASK_INSTRUCTION = '确定输入类型、与待澄清任务的关系及处理方式；不要生成回复、目标或执行计划。'
+ROUTING_TASK_INSTRUCTION = '先依据提供的任务或对话证据判断归属，再判断输入类型与处理方式；不要生成回复、目标或执行计划。'
 
 DIRECT_RESPONSE_TASK_INSTRUCTION = """直接回应本轮输入。仅当缺失信息会实质改变答复且无法从当前证据
 或已有约定确定时，提出简短澄清。不要再次询问已确定的信息。分析材料时，可以交付有依据的解释或明确歧义；
@@ -562,14 +572,26 @@ OWNERLESS_CHOICE_INSTRUCTION = """
 - 独立请求用 task_relation=new。继续明确提供的最近自由对话时，若 schema 含 recent_followup，按该字段区分直接答或查外部资料；若没有该字段且没有待澄清任务，task_relation=continue 只表示承接最近对话，不表示归入旧任务。
 """
 
-HISTORICAL_TASK_OWNERSHIP_INSTRUCTION = OWNERLESS_CHOICE_INSTRUCTION + """
+HISTORICAL_TASK_OWNERSHIP_INSTRUCTION = OWNERLESS_CHOICE_INSTRUCTION + TASK_OWNERSHIP_SCOPE_RULES + """
 historical_candidates 是已完成的历史任务，是本次候选而不是推荐归属；recent_conversation 是最近无任务问答，waiting_tasks 是待澄清问题。若疑似补充待澄清问题，保持 recent_followup=none，history_owner=null。
-- 两种证据都可继续。direct：追问、比较、核对或处理旧问答里的具体对象、结论或产物。scope：只读概念问答，换了问题角度，但对象已经被明确纳入同一任务的学习目标或研究范围，且旧问答对它有实质讨论。问代表器物、机制或一个已讨论对象的新维度，即使需要补一般知识，也不因此变成新任务。scope 不用于联网执行、生成文件、修改、发送、提醒或其他操作。
-- 先逐项看旧问题本身在研究什么，再看答案是否实质展开本轮对象。检验 scope 时，把恰好包含本轮答案的那句话拿开，问旧任务是否仍明确把该对象作为学习范围的一部分。若旧问题在列举多个对象，旧答只把这个对象当作清单条目或例子，即使该条目给出了本轮答案，也不是范围承接的证据；另一个任务对该对象作了专题讨论或把它作为核心比较的一方，优先后者。同领域、同关键词不能单独成立。两边都实质讨论且本轮没给出可区分的意思，则澄清；不能只凭候选排序选。
+- 检验 scope 时，拿开恰好包含本轮答案的那句话，问旧任务是否仍明确把该对象纳入研究。若另一任务对它作了专题讨论，优先专题任务；两边都实质讨论且本轮不能区分，则澄清，不凭排序选择。
 - 没有“上次”等字样也可承接；允许异名、简称和合理省略。若本轮明确另起话题、最近无任务对话已足以解释，或是在回答待澄清任务，不选已完成任务。
-- 唯一且有原文依据：history_owner 填候选 choice，history_answer_indices 填能证明承接或范围的 1 至 3 个 answer_index（不要猜），history_basis 填 direct 或 scope，history_ambiguous=false，task_relation=continue。未选择时 history_basis=null。scope 必须是 input_types 仅含 question、handling=respond、conversation_answer=true。
+- 唯一且有原文依据：history_owner 填候选 choice，history_answer_indices 填能证明承接或范围的 1 至 3 个 answer_index（不要猜），history_basis 填 direct 或 scope，history_ambiguous=false，task_relation=continue。未选择时 history_basis=null。scope 必须是 input_types 仅含 question；能可靠直答用 respond、conversation_answer=true，需要外部取证用 assess、conversation_answer=false。
 - 多项具体线索都说得通且不能安全区分：history_owner=null、history_answer_indices=[]、history_ambiguous=true。仅仅相关、证据不足或独立请求：history_owner=null、history_answer_indices=[]、history_ambiguous=false。
 - 最近无任务问答只有在确实补足本轮对象、范围或指代时才承接，词相似不算。只需上下文和常识即可答时填 recent_followup=answer、conversation_answer=true；明确要求联网核对该回答时填 recent_followup=lookup、handling=assess、input_types 仅含 task_request。两者均用 task_relation=new、history_owner=null；lookup 不用于写文件、发消息、提醒或其他操作。其余 recent_followup=none。
-- 历史、最近对话和待澄清任务都没有可核对的承接时，才按独立请求填 task_relation=new、history_owner=null、recent_followup=none。
+- 历史、最近对话和待澄清任务都没有可核对的承接时，才按独立请求填 task_relation=new、history_owner=null、recent_followup=none。若有候选，指出最接近的实际 choice 作为 history_rejected_choice；对象不同填 different_object，目标或范围不同填 different_scope，材料不足以判断填 insufficient_evidence。不猜编号。
 - 归属与执行方式分开。直接概念追问用 question/respond；要求联网核实、改文件或执行其他操作仍按普通规则 assess，不能只因它来自旧任务或沿用旧授权便直接执行。不能取消旧任务，不延续旧工作指令。只按 Schema 返回路由，不回答本轮问题。
+"""
+
+GROUNDED_OWNERSHIP_INSTRUCTION = """
+本次是所有候选共用的归属判断。focused_choice 若非空，只标记入口当前任务，不是结论。
+先找当前问法与哪组原始问答有具体连接，再比较范围。旧问答不必已经回答本轮问题：若旧答明确介绍
+两个对象之间的评价、比较、协作或其他具体联系，本轮追问那两个对象的关系或该联系的来源，是 direct，
+不是因为「关系没讲完」就判目标不同。相反，同名、同领域或只是分别出现在清单里都不能建立联系。
+优先能解释为什么会这样追问的原始片段；只有多个候选都有具体且不可区分的连接才澄清。
+判归属后独立决定直答还是需要查证，不能因需要查证而拆任务。
+选中任务时，history_connections 对每个 history_answer_indices 位置返回一项：answer_index，对应本轮
+逐字短引文 input_quote，以及该位置的 question 或 answer 中能体现这条连接的逐字连续引文 prior_quote。
+不要引用标题、其他候选、裁剪标记或仅凭共同主题拼出联系；不修改标点，不加引号，不用省略号拼接。
+没选任务时 history_connections=[]。比较候选时如果明确无关，填最接近的候选及否决类别，不用含糊的不足代替不同范围。
 """

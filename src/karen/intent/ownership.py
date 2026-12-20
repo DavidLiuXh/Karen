@@ -16,6 +16,10 @@ _MAX_CUES = 96
 _MAX_PRIOR_EXCHANGES = 3
 _MIN_FOCUSED_BYTES = 192
 
+# The contextual candidate does not consume a historical alternative.
+MAX_HISTORY_ALTERNATIVES = 3
+MAX_GROUNDED_CHOICES = MAX_HISTORY_ALTERNATIVES + 1
+
 
 @dataclass(frozen=True)
 class OwnershipEvidence:

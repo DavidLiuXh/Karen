@@ -116,7 +116,7 @@ class TaskStore:
             ORDER BY t.rowid
         """).fetchall()
 
-    def recent_history_candidates(self, *, project, channel, after, owner_prefix=None):
+    def recent_history_candidates(self, *, project, channel, after, owner_prefix=None, evidence_terms=None):
         """Read titles only after the candidate's project and channel are verified."""
         if channel == "cli" and self.db.execute(
             "SELECT 1 FROM task_settings WHERE key='weixin_owner'"
@@ -127,6 +127,10 @@ class TaskStore:
         if channel not in {"cli", "weixin"} or (channel == "weixin" and not owner_prefix):
             return ()
         marker = "weixin" if channel == "weixin" else None
+        if evidence_terms and any(evidence_terms):
+            return self._content_history_candidates(
+                project, marker, after, owner_prefix, evidence_terms,
+            )
         return self.db.execute("""
             SELECT t.task_id, t.title, r.turn_no
             FROM tasks t JOIN task_turns r ON r.turn_id = (
@@ -143,6 +147,69 @@ class TaskStore:
             ORDER BY julianday(r.received_at) DESC, t.task_id
             LIMIT 24
         """, (after.isoformat(), project, marker, owner_prefix, owner_prefix)).fetchall()
+
+    def _content_history_candidates(self, project, channel, after, owner_prefix, lanes):
+        """Rank scoped content before cutting the shortlist; age only breaks ties."""
+        # Distinct pools stop many weak lexical hits from crowding short names
+        # out before Python verifies the exact original exchanges.
+        lexical, short = (tuple(dict.fromkeys(lane))[:32] for lane in lanes)
+        tables, args, rankings = [], [], []
+        for name, terms in (("lexical", lexical), ("short", short)):
+            if not terms:
+                continue
+            tables.append(name + "_terms(term) AS (VALUES " + ", ".join("(?)" for _ in terms) + ")")
+            args.extend(terms)
+            # Scarcer terms help disambiguate an object whose domain words
+            # also appear across many identical-looking unrelated tasks.
+            rankings.append(f"""
+                {name}_hits AS MATERIALIZED (
+                    SELECT task_id, evidence_at, term FROM scoped JOIN {name}_terms
+                    ON instr(content, term)>0
+                ), {name}_frequency AS (
+                    SELECT term, count(*) AS frequency FROM {name}_hits GROUP BY term
+                ), {name} AS (
+                    SELECT task_id FROM {name}_hits JOIN {name}_frequency USING(term)
+                    GROUP BY task_id ORDER BY
+                        SUM(1.0 * length(term) * length(term) / frequency) DESC,
+                        MAX(julianday(evidence_at)) DESC, task_id LIMIT 12
+                )
+            """)
+        matched = " UNION ".join("SELECT task_id FROM " + name for name, terms in (
+            ("lexical", lexical), ("short", short),
+        ) if terms)
+        sql = "WITH " + ", ".join(tables) + """, scoped AS MATERIALIZED (
+            SELECT t.task_id, t.title, latest.turn_no, latest.state, success.received_at AS evidence_at,
+                   success.text AS evidence_question,
+                   json_extract(success.deliverables_json, '$[0].text') AS evidence_answer,
+                   lower(CASE WHEN latest.state='completed' THEN t.title || ' ' || t.session ELSE (
+                       SELECT group_concat(h.text || ' ' ||
+                           coalesce(json_extract(h.deliverables_json, '$[0].text'), ''), ' ')
+                       FROM task_turns h WHERE h.task_id=t.task_id AND h.state='completed'
+                   ) END) AS content
+            FROM tasks t JOIN task_turns latest ON latest.turn_id = (
+                SELECT turn_id FROM task_turns WHERE task_id=t.task_id ORDER BY turn_no DESC LIMIT 1
+            )
+            JOIN task_turns success ON success.turn_id = (
+                SELECT turn_id FROM task_turns WHERE task_id=t.task_id AND state='completed'
+                ORDER BY turn_no DESC LIMIT 1
+            )
+            WHERE t.closed=0 AND latest.state IN ('completed', 'failed')
+              AND json_extract(t.session, '$.user_context.project_id') IS ?
+              AND json_extract(t.session, '$.user_context.reply_channel') IS ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM task_turns x WHERE x.task_id=t.task_id AND
+                  CASE WHEN ? IS NULL THEN x.input_source IS NOT NULL
+                       ELSE x.input_source IS NULL OR instr(x.input_source, ?)<>1 END
+              )
+        ), """ + ", ".join(rankings) + """, recent AS (
+            SELECT task_id FROM scoped WHERE state='completed' AND julianday(evidence_at)>=julianday(?)
+            ORDER BY julianday(evidence_at) DESC, task_id LIMIT 8
+        )
+        SELECT task_id,title,turn_no,state,evidence_question,evidence_answer FROM scoped
+        WHERE task_id IN (""" + matched + """ UNION SELECT task_id FROM recent)
+        ORDER BY julianday(evidence_at) DESC, task_id"""
+        return self.db.execute(sql, (*args, project, channel, owner_prefix, owner_prefix,
+                                     after.isoformat())).fetchall()
 
     def session(self, task_id):
         row = self.db.execute("SELECT session FROM tasks WHERE task_id=?", (task_id,)).fetchone()

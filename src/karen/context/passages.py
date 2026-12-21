@@ -70,7 +70,7 @@ def _clip(text, cap, anchor=0):
     return ("…" if start else "") + raw[start:end].decode("utf-8", "ignore") + ("…" if end < len(raw) else "")
 
 
-def passage_excerpt(text, cues, query="", *, subjects=(), targets=(), limit=640):
+def passage_excerpt(text, cues, query="", *, subjects=(), targets=(), limit=640, ownership=False):
     """Choose original coherent spans that retain both the topic and the asked dimension."""
     if len(text.encode()) <= limit:
         return text
@@ -114,7 +114,16 @@ def passage_excerpt(text, cues, query="", *, subjects=(), targets=(), limit=640)
                 size = len(excerpt.encode())
                 # An immediately adjacent sentence in the same paragraph may
                 # name examples without repeating the full retrieval term.
-                score = (explicit, both, min(len(facet), 8), weight, min(size, 360), -size, -j)
+                # For ownership, preserve substantive treatment of the same object, not
+                # incidental coverage of more generic words from the new request.
+                # This only ranks original excerpts; it never supplies a decision.
+                anchor_terms = [term for term in matched if len(term) >= 3] if ownership else []
+                widest = max((len(term) for term in anchor_terms), default=0)
+                repeated = max((len(term) * min(2, lower.count(term) - 1)
+                                for term in anchor_terms), default=0)
+                score = (explicit, both, min(len(facet), 8),
+                         repeated, widest,
+                         weight, min(size, 360), -size, -j)
                 choices.append((score, j, end, excerpt, matched, facet))
     if not choices:
         return _clip(text, limit)

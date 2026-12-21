@@ -7,8 +7,8 @@ or alters the task ledger. Message indices always refer to the original ledger.
 import re
 from dataclasses import dataclass
 
-from ..context.passages import narrative, passage_excerpt
 from ..context.contracts import MATCHING_EXCERPT_BYTES, decision_excerpt
+from ..context.passages import narrative, passage_excerpt
 
 _PARTS = re.compile(r"[a-z0-9][a-z0-9_./-]*|[\u3400-\u9fff]+", re.IGNORECASE)
 _GAP = "\n[…省略中段…]\n".encode()
@@ -107,7 +107,7 @@ def project_task_ownership(messages, text: str, limit: int = MATCHING_EXCERPT_BY
             original = narrative(content)
             hits = _matches(original, cues)
             fallback = decision_excerpt(original, limit)
-            excerpt = passage_excerpt(original, cues, text, limit=limit) if hits else fallback
+            excerpt = passage_excerpt(original, cues, text, limit=limit, ownership=True) if hits else fallback
             # Preserve orientation only after the main evidence has its budget.
             raw = original.encode()
             spare = limit - len(excerpt.encode()) - 2 * len(_GAP)

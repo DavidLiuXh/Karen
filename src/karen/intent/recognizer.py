@@ -55,6 +55,14 @@ from .wire import compact_repeated_text, includes_wire_marker, relocate_extra_fi
 # Generation, review and bounded repair share one stage deadline.
 INTENT_STAGE_TIMEOUT_SECONDS = 120
 
+TASK_USER_CONTEXT_INSTRUCTION = """
+task_user_context 仅含同一任务中未展示于本轮问答摘录的用户原话。按 message_index 和
+selected_message_indices 还原先后：继续遵守仍适用于本轮的明确约束及其最新更正，
+不重放早先的一次性操作请求（不论成功或失败），不把旧指令作为执行或扩大授权的依据。
+若先前约束和本轮请求冲突，优先采用用户明确的新要求；不自行改写未被替换的限制。
+"""
+
+
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 QuestionStatus = Literal["pending", "answered", "withdrawn", "not_required"]
 
@@ -583,11 +591,12 @@ class IntentRecognizer:
         guard = self._memory_clarification(state)
         if guard:
             return guard
+        model_inputs = self._model_inputs(state)
+        task_context_instruction = TASK_USER_CONTEXT_INSTRUCTION if "task_user_context" in model_inputs else ""
         request = ModelRequest(
             role="intent_clarity",
             system_instruction=(
-                CLARITY_SYSTEM_INSTRUCTION
-                + MEMORY_CONTEXT_INSTRUCTION
+                CLARITY_SYSTEM_INSTRUCTION + MEMORY_CONTEXT_INSTRUCTION + task_context_instruction
             ),
             task_instruction=CLARITY_TASK_INSTRUCTION + (
                 prompt_text.QUESTION_STATE_INSTRUCTION if state["session"].clarification_items
@@ -595,7 +604,7 @@ class IntentRecognizer:
             ),
             input_data={
                 key: value
-                for key, value in self._model_inputs(state).items()
+                for key, value in model_inputs.items()
                 if key not in {"routing", "clarity"}
             },
             output_schema=ClarityAssessment.model_json_schema(),
@@ -1342,6 +1351,7 @@ class IntentRecognizer:
         inputs = self._model_inputs(state)
         if "memory" in inputs:
             inputs["memory"] = recall_decision_context(inputs["memory"])
+        task_context_instruction = TASK_USER_CONTEXT_INSTRUCTION if "task_user_context" in inputs else ""
         if state["session"].routing.capability_question and self.capabilities is not None:
             inputs["registered_tools"] = [
                 {"name": tool.name, "description": tool.to_dict().get("description")}
@@ -1349,7 +1359,7 @@ class IntentRecognizer:
             ]
         request = ModelRequest(
             role="intent_response",
-            system_instruction=DIRECT_RESPONSE_INSTRUCTION,
+            system_instruction=DIRECT_RESPONSE_INSTRUCTION + task_context_instruction,
             task_instruction=prompt_text.DIRECT_RESPONSE_TASK_INSTRUCTION,
             input_data=inputs,
             output_schema=DirectAssessment.model_json_schema(),
@@ -1364,7 +1374,9 @@ class IntentRecognizer:
                 replace(
                     request,
                     role="intent_response_review",
-                    system_instruction=prompt_text.DIRECT_RESPONSE_REVIEW_SYSTEM_INSTRUCTION,
+                    system_instruction=(
+                        prompt_text.DIRECT_RESPONSE_REVIEW_SYSTEM_INSTRUCTION + task_context_instruction
+                    ),
                     task_instruction=DIRECT_RESPONSE_REVIEW_INSTRUCTION,
                     input_data={"original_input": inputs, "draft": assessment.model_dump(mode="json")},
                     timeout_seconds=max(0, deadline - loop.time()),
@@ -1410,26 +1422,54 @@ class IntentRecognizer:
         }
 
     @staticmethod
-    def _messages_for_turn(session: IntentSession) -> tuple[Message, ...]:
-        index = session.routing.task_answer_index
+    def _turn_message_indices(session: IntentSession) -> tuple[int, ...]:
         history = session.messages
+        index = session.routing.task_answer_index
         indices = session.routing._historical_answer_indices
-        if (indices and not session.clarification_items and history
-                and history[-1].role == "user" and all(
-                    0 < i < len(history) - 1 and tuple(m.role for m in history[i-1:i+1])
-                    == ("user", "assistant") for i in indices)):
-            return (*(m for i in indices for m in history[i-1:i+1]), history[-1])
-        if (index is not None and 0 < index < len(history) - 1
-                and not session.clarification_items and history[-1].role == "user"
-                and tuple(m.role for m in history[index - 1:index + 1]) == ("user", "assistant")):
-            return (*history[index - 1:index + 1], history[-1])
-        return history
+
+        def valid_answer(i):
+            return (0 < i < len(history) - 1
+                    and (history[i - 1].role, history[i].role) == ("user", "assistant"))
+
+        if history and not session.clarification_items and history[-1].role == "user":
+            if indices and all(valid_answer(i) for i in indices):
+                return (*(j for i in indices for j in (i - 1, i)), len(history) - 1)
+            if index is not None and valid_answer(index):
+                return index - 1, index, len(history) - 1
+        return tuple(range(len(history)))
+
+    @staticmethod
+    def _turn_messages_and_context(session: IntentSession):
+        """Do not use ownership citations as the only source of task requirements."""
+        history = session.messages
+        indices = IntentRecognizer._turn_message_indices(session)
+        selected = tuple(history[i] for i in indices)
+        if len(selected) == len(history):
+            return selected, {}
+        present = set(indices)
+        omitted = [
+            {"message_index": i, "content": message.content}
+            for i, message in enumerate(history)
+            if message.role == "user" and i not in present
+        ]
+        # Preserve user instructions and revisions verbatim in chronological
+        # order, but do not reload omitted assistant replies or duplicate pairs.
+        return selected, ({"task_user_context": {
+            "selected_message_indices": list(indices),
+            "prior_user_messages": omitted,
+        }} if omitted else {})
+
+    @staticmethod
+    def _messages_for_turn(session: IntentSession) -> tuple[Message, ...]:
+        return IntentRecognizer._turn_messages_and_context(session)[0]
 
     @staticmethod
     def _model_inputs(state: IntentState) -> dict:
         session = state["session"]
+        selected, task_user_context = IntentRecognizer._turn_messages_and_context(session)
         inputs = {
-            "messages": [m.model_dump(mode="json") for m in IntentRecognizer._messages_for_turn(session)],
+            "messages": [m.model_dump(mode="json") for m in selected],
+            **task_user_context,
             "user_context": session.model_dump(mode="json")["user_context"],
             "timezone": session.timezone,
             "time_context": session.time_context(),
@@ -1556,9 +1596,10 @@ class IntentRecognizer:
 
     async def _assess(self, state: IntentState) -> dict:
         inputs = self._model_inputs(state)
+        task_context_instruction = TASK_USER_CONTEXT_INSTRUCTION if "task_user_context" in inputs else ""
         request = ModelRequest(
             role="intent",
-            system_instruction=INTENT_SYSTEM_INSTRUCTION,
+            system_instruction=INTENT_SYSTEM_INSTRUCTION + task_context_instruction,
             task_instruction=INTENT_TASK_INSTRUCTION,
             input_data=inputs,
             output_schema=Assessment.model_json_schema(),
@@ -1634,17 +1675,21 @@ class IntentRecognizer:
             raise ValueError("UNRESOLVED_QUESTIONS_BLOCK_EXECUTION")
         decision = state["decision"]
         draft = decision.goal
+        selected, task_user_context = IntentRecognizer._turn_messages_and_context(session)
         context = {
             "timezone": session.timezone,
             "time_context": session.time_context(),
             "response_instruction": RESPONSE_INSTRUCTION,
-            "execution_instruction": GOAL_CONTEXT_INSTRUCTION,
+            "execution_instruction": GOAL_CONTEXT_INSTRUCTION + (
+                TASK_USER_CONTEXT_INSTRUCTION if task_user_context else ""
+            ),
             "input_routing": session.routing.model_dump(mode="json"),
             "constraints": draft.constraints,
             "supporting_facts": draft.supporting_facts,
             "evidence_coverage": [use.model_dump(mode="json") for use in draft.evidence_coverage],
             "user_context": session.user_context,
-            "conversation": [m.model_dump(mode="json") for m in IntentRecognizer._messages_for_turn(session)],
+            "conversation": [m.model_dump(mode="json") for m in selected],
+            **task_user_context,
             "clarification_items": [item.model_dump(mode="json")
                                     for item in session.clarification_items],
         }

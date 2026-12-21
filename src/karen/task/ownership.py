@@ -1,11 +1,11 @@
 """Ownerless ownership evidence and decisions, independent of admission and memory."""
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 from typing import Literal
 
+from ..context.passages import narrative, passage_excerpt
 from ..intent.ownership import _matches
 from .historical import implicit_topic_cues
-from ..context.passages import narrative, passage_excerpt
 
 _LIMIT = 640
 _RELATION = re.compile(r"(?:是否|是不是|是)?属于|归入|归属|算不算|是否算|与.+?(?:有何|什么)关系")
@@ -57,7 +57,7 @@ def recall_exchanges(search, session):
     """Rank scoped original exchanges; explicit subject hits outrank broad topic overlap."""
     candidates = []
     history = session.messages
-    for i in range(max(1, len(history) - 24), len(history)):
+    for i in range(1, len(history)):
         q, a = history[i - 1:i + 1]
         if (q.role, a.role) != ("user", "assistant"):
             continue
@@ -89,7 +89,7 @@ def recall_exchanges(search, session):
             "question": passage_excerpt(q, search.cues, search.query, subjects=search.subject,
                                         targets=search.target, limit=_LIMIT),
             "answer": passage_excerpt(a, search.cues, search.query, subjects=search.subject,
-                                      targets=search.target, limit=_LIMIT),
+                                      targets=search.target, limit=_LIMIT, ownership=True),
         }))
     # Content specificity is the first sort key; lots of broad matches cannot replace it.
     score = 100000 * max(w for w, _ in exhibits) + sum(search.cues[t] for t in covered)
@@ -99,14 +99,14 @@ def recall_exchanges(search, session):
 def recall_short_exchanges(text, session):
     """Conservative fallback for two short, separate shared CJK spans.
 
-    This is a candidate hint only, used when the existing selector yields
-    nothing. A single shared term never admits a task.
+    This is an independent candidate hint. A single shared term never
+    admits a task.
     """
     if not 4 <= len(text.strip()) <= 192:
         return 0, []
     spans = [(m.start(), m.group(1)) for m in re.finditer(r"(?=([\u3400-\u9fff]{2}))", text)]
     exhibits = []
-    for i in range(max(1, len(session.messages) - 24), len(session.messages)):
+    for i in range(1, len(session.messages)):
         q, a = session.messages[i-1:i+1]
         if (q.role, a.role) != ("user", "assistant"):
             continue
@@ -121,15 +121,16 @@ def recall_short_exchanges(text, session):
         }
         if not terms or len(terms) < 2:
             continue
+        exhibits.append((len(terms), i, q.content, prose, terms))
+    exhibits = sorted(exhibits, key=lambda e: (-e[0], -e[1]))[:3]
+    excerpts = []
+    for _, i, q, prose, terms in sorted(exhibits, key=lambda e: e[1]):
         cues = dict.fromkeys(sorted(terms), 4)
-        exhibits.append((len(terms), {"answer_index": i,
-            "question": passage_excerpt(q.content, cues, text, limit=_LIMIT),
-            "answer": passage_excerpt(prose, cues, text, limit=_LIMIT),
-        }))
-    exhibits = sorted(exhibits, key=lambda e: (-e[0], -e[1]["answer_index"]))[:3]
-    return max((score for score, _ in exhibits), default=0), [
-        e for _, e in sorted(exhibits, key=lambda x: x[1]["answer_index"])
-    ]
+        excerpts.append({"answer_index": i,
+            "question": passage_excerpt(q, cues, text, limit=_LIMIT),
+            "answer": passage_excerpt(prose, cues, text, limit=_LIMIT, ownership=True),
+        })
+    return max((score for score, *_ in exhibits), default=0), excerpts
 
 
 @dataclass(frozen=True)

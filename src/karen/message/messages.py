@@ -234,6 +234,7 @@ TASK_SELECT_OWNER = "这条输入已保留。请用 /use ID 指定它回答的�
 TASK_HISTORY_CHOOSE = "这条请求可能接续下面的旧任务。请用对应的 /use ID 选择；如果是新任务，用 /new。"
 TASK_HISTORY_NOT_FOUND = "这条请求已保留，但没能核实是哪次任务。知道编号可用 /use ID；如果是新任务，用 /new。"
 TASK_HISTORY_MORE_CHOICES = "还有其他可能的任务；也可以用 /tasks 查看。"
+TASK_HISTORY_FAILED_TURN = "该任务上一轮失败。此处用 /use 只会提交这条新输入，不会重放失败的那轮。"
 TASK_SELECT_PENDING = "还有一条输入等待关联，请先用 /use ID 指定任务，再发送其他补充。"
 TASK_INPUT_REJECTED = "任务输入未接收（{code}）。"
 TASK_EVENT = "[{task_id} · {state}]\n{text}"

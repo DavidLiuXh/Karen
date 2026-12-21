@@ -12,8 +12,14 @@ from ..intent.recognizer import InputRouting, Message, UnassignedRoutingCandidat
 from ..message import messages
 from .addressing import task_reference_ids
 from .exact_save import ExactSave, exact_save
-from .historical import history_reference, implicit_task_evidence, implicit_topic_cues, matching_answers
-from .ownership import adjudicate, recall_exchanges, recall_short_exchanges, search_for
+from .historical import (
+    history_reference,
+    implicit_task_evidence,
+    implicit_topic_cues,
+    matching_answers,
+)
+from .history_recall import completed_evidence, lookup_terms, merge_ownership_candidates
+from .ownership import Ownership, adjudicate, recall_exchanges, recall_short_exchanges, search_for
 from .ownership_decision import Candidate, decide
 from .storage import TaskStorageError
 
@@ -95,14 +101,22 @@ class TaskInteraction:
         # Verify storage scope before reading titles or opening task sessions.
         # A local miss adds no model call.
         try:
-            rows = self.manager.historical_candidates(self.session, source, received_at - timedelta(days=30))
+            terms = lookup_terms(text, cues, search, ref, grounded=grounded or bool(ref and ref.strong))
+            rows = self.manager.historical_candidates(
+                self.session, source, received_at - timedelta(days=30),
+                **({"evidence_terms": terms} if terms and any(terms) else {}),
+            )
             if rows == ():  # No verified channel scope.
                 return None
-            found, similar, implicit, proposed, ready = [], [], [], [], []
+            found, similar, implicit, proposed, short = [], [], [], [], []
             current = self.focus
             for row in rows:
                 task = self.manager.tasks.get(row["task_id"])
-                if task is None or task.closed or task.state != "completed" or task.save_failed:
+                if (task is None or task.closed or task.save_failed
+                        or (task.state != "completed" and not (
+                            ref is None and grounded and task.state == "failed"
+                            and "evidence_answer" in row.keys()
+                        ))):
                     continue
                 if task.runner is not None and not task.runner.done():
                     continue
@@ -111,14 +125,19 @@ class TaskInteraction:
                         or cached.user_context.get("reply_channel") != self.session.user_context.get("reply_channel")):
                     continue
                 if ref is None:
+                    evidence_session = completed_evidence(cached, row) if task.state == "failed" else cached
+                    if evidence_session is None:
+                        continue
                     if grounded:
-                        ready.append((row, task, cached))
+                        score, evidence = recall_short_exchanges(text, evidence_session)
+                        if evidence:
+                            short.append((score, row, task, cached, evidence))
                     if cues:
-                        score, evidence = implicit_task_evidence(cues, cached, query=text)
+                        score, evidence = implicit_task_evidence(cues, evidence_session, query=text)
                         if evidence:
                             implicit.append((score, row, task, cached, evidence))
                     if search is not None and (search.cues or search.subject):
-                        score, evidence = recall_exchanges(search, cached)
+                        score, evidence = recall_exchanges(search, evidence_session)
                         if evidence:
                             proposed.append((score, row, task, cached, evidence))
                     continue
@@ -139,9 +158,8 @@ class TaskInteraction:
                             "legacy": ids(implicit), "proposed": ids(proposed),
                         })
                 active = proposed if mode == "on" else implicit
-                if grounded and not active:
-                    active = [(score, row, task, cached, evidence) for row, task, cached in ready
-                              for score, evidence in (recall_short_exchanges(text, cached),) if evidence]
+                if grounded:
+                    active = merge_ownership_candidates(active, short, text)
                 if grounded and current is not None:
                     focused = self.manager.tasks.get(current)
                     if focused is None or focused.closed or focused.state != "completed" or focused.save_failed:
@@ -240,13 +258,21 @@ class TaskInteraction:
             return messages.TASK_SELECT_PENDING
         if self.focus != focus_snapshot or (grounded and self.explicit_focus):
             return self._choose_history(text, received_at, source, [])
-        candidates = [row for _, row, *_ in ranked]
-        hidden_score = max((r[0] for r in ranked[len(displayed):]), default=None)
+        candidates = [row for _, row, *_ in (displayed if grounded else ranked)]
         if grounded:
             result = decide(decision, text, [
                 Candidate(row["task_id"], score, tuple(evidence), session.messages)
                 for score, row, _, session, evidence in displayed
-            ], hidden_score)
+            ])
+            if result.outcome == "attach":
+                _, row, task, session, _ = displayed[result.slot]
+                if (task.state == "failed" and not task.closed and not task.save_failed
+                        and task.turn_count == row["turn_no"]
+                        and self.manager.session_for(task) is session):
+                    # Completed history can be evidence for a failed task without
+                    # implying permission to continue that task automatically.
+                    candidates = [row]
+                    result = Ownership("clarify", "failed_task_requires_selection")
             self.manager.observer.emit("task.ownership_decision", data={
                 "outcome": result.outcome, "basis": result.reason, "focus": focus_snapshot,
                 "shown_task_ids": [r[1]["task_id"] for r in displayed],
@@ -256,10 +282,14 @@ class TaskInteraction:
                 "answer_indices": result.answer_indices,
             })
         else:
+            hidden_score = max((r[0] for r in ranked[len(displayed):]), default=None)
             result = adjudicate(decision, [(score, {e["answer_index"] for e in evidence})
                                            for score, _, _, _, evidence in displayed], hidden_score)
         if result.outcome == "clarify":
-            return self._choose_history(text, received_at, source, candidates, limit=capacity)
+            choice = self._choose_history(text, received_at, source, candidates, limit=capacity)
+            if result.reason == "failed_task_requires_selection":
+                return choice + "\n" + messages.TASK_HISTORY_FAILED_TURN
+            return choice
         if result.outcome == "independent":
             if (result.reason == "not_supported" and decision.task_relation == "new"
                     and decision.recent_followup == "none"

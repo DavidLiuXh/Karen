@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from dynamic_graph.models.client import ModelCallError
 
 from ..context.contracts import decision_excerpt
-from ..intent.ownership import project_task_ownership
+from ..intent.ownership import MAX_HISTORY_ALTERNATIVES, project_task_ownership
 from ..intent.recognizer import InputRouting, Message, UnassignedRoutingCandidate
 from ..message import messages
 from .addressing import task_reference_ids
@@ -18,7 +18,6 @@ from .ownership_decision import Candidate, decide
 from .storage import TaskStorageError
 
 MAX_UNASSIGNED_WAITING_TASKS = 8
-MAX_IMPLICIT_HISTORY_TASKS = 3
 
 
 class TaskInteraction:
@@ -61,14 +60,14 @@ class TaskInteraction:
         self.focus = None
         return answer
 
-    def _choose_history(self, text, received_at, source, choices):
+    def _choose_history(self, text, received_at, source, choices, *, limit=MAX_HISTORY_ALTERNATIVES):
         self.pending = (text.strip(), received_at, source)
         self.historical_pending = True
         lines = []
-        for row in choices[:3]:
+        for row in choices[:limit]:
             title = " ".join("".join(c if c.isprintable() else " " for c in row["title"]).split())[:65]
             lines.append(f"/use {row['task_id']}  {title}")
-        if len(choices) > 3:
+        if len(choices) > limit:
             lines.append(messages.TASK_HISTORY_MORE_CHOICES)
         return "\n".join([messages.TASK_HISTORY_CHOOSE if lines else messages.TASK_HISTORY_NOT_FOUND, *lines])
 
@@ -133,7 +132,7 @@ class TaskInteraction:
                     def ids(records):
                         return [
                             {"task_id": r["task_id"], "answer_indices": [e["answer_index"] for e in evidence]}
-                            for _, r, _, _, evidence in sorted(records, key=lambda x: -x[0])[:MAX_IMPLICIT_HISTORY_TASKS]
+                            for _, r, _, _, evidence in sorted(records, key=lambda x: -x[0])[:MAX_HISTORY_ALTERNATIVES]
                         ]
                     if implicit or proposed:
                         self.manager.observer.emit("task.history_ownership_shadow", data={
@@ -209,7 +208,12 @@ class TaskInteraction:
         ranked = sorted(implicit, key=lambda record: (
             not (grounded and record[1]["task_id"] == focus_snapshot), -record[0],
         ))
-        displayed = ranked[:MAX_IMPLICIT_HISTORY_TASKS]
+        # The focused comparison is additional context, not a replacement
+        # for one of the independently retrieved alternatives.
+        capacity = MAX_HISTORY_ALTERNATIVES + int(
+            grounded and bool(ranked) and ranked[0][1]["task_id"] == focus_snapshot
+        )
+        displayed = ranked[:capacity]
         slate = [{"choice": i, "title": decision_excerpt(row["title"], 256), "exchanges": evidence}
                  for i, (_, row, _, _, evidence) in enumerate(displayed, start=1)]
         # Completed tasks are only one possible interpretation. Keep the last
@@ -246,6 +250,7 @@ class TaskInteraction:
             self.manager.observer.emit("task.ownership_decision", data={
                 "outcome": result.outcome, "basis": result.reason, "focus": focus_snapshot,
                 "shown_task_ids": [r[1]["task_id"] for r in displayed],
+                "unshown_candidate_count": len(ranked) - len(displayed),
                 "nominated_choice": decision.history_owner,
                 "task_id": displayed[result.slot][1]["task_id"] if result.slot is not None else None,
                 "answer_indices": result.answer_indices,
@@ -254,7 +259,7 @@ class TaskInteraction:
             result = adjudicate(decision, [(score, {e["answer_index"] for e in evidence})
                                            for score, _, _, _, evidence in displayed], hidden_score)
         if result.outcome == "clarify":
-            return self._choose_history(text, received_at, source, candidates)
+            return self._choose_history(text, received_at, source, candidates, limit=capacity)
         if result.outcome == "independent":
             if (result.reason == "not_supported" and decision.task_relation == "new"
                     and decision.recent_followup == "none"
@@ -263,7 +268,7 @@ class TaskInteraction:
                 self.manager.observer.emit("task.history_owner_needs_evidence", data={
                     "shown_candidates": len(displayed), "reason": decision.history_rejection or "missing_rejection",
                 })
-                return self._choose_history(text, received_at, source, candidates)
+                return self._choose_history(text, received_at, source, candidates, limit=capacity)
             self.manager.observer.emit("task.history_owner_unmatched", data={
                 "shown_candidates": len(displayed), "reason": result.reason,
                 "rejected_choice": decision.history_rejected_choice, "rejection": decision.history_rejection,
@@ -274,7 +279,7 @@ class TaskInteraction:
                 return UnassignedRoutingCandidate.model_validate(decision.model_dump(exclude={
                     "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "history_connections",
                 }))
-            return self._choose_history(text, received_at, source, candidates) if grounded else None
+            return self._choose_history(text, received_at, source, candidates, limit=capacity) if grounded else None
         _, row, task, session, _ = displayed[result.slot]
         indices = result.answer_indices
         if (task.closed or task.state != "completed" or task.turn_count != row["turn_no"]

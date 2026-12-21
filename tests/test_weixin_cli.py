@@ -123,7 +123,9 @@ async def test_dual_channel_runs_and_stops_both_channels(tmp_path, monkeypatch, 
             assert stopped == {"console", "weixin"}
 
     class Channel:
-        def __init__(self, *, agent, initial_session, **kwargs):
+        def __init__(self, *, agent, initial_session, store, **kwargs):
+            self.store = store
+            agents["weixin_store"] = store
             agents["weixin"] = agent
             assert "cli_file_deliveries" not in initial_session.user_context
 
@@ -177,7 +179,9 @@ async def test_dual_channel_runs_and_stops_both_channels(tmp_path, monkeypatch, 
     console, channel = agents["console"], agents["weixin"]
     assert console.memory is channel.memory
     assert console.resources is channel.resources
-    assert console.link_run is not None and channel.link_run is None
+    assert console.link_run is not None and channel.link_run is not None
+    assert console.link_run.__self__ is not channel.link_run.__self__
+    assert console.send_bound_weixin.__self__ is agents["weixin_store"]
     assert "weixin.prepare_file@1.0.0" not in all_capabilities_policy(console.engine).allowed_tools
     assert "weixin.prepare_file@1.0.0" in all_capabilities_policy(channel.engine).allowed_tools
 

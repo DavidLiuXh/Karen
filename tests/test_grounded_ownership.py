@@ -91,3 +91,85 @@ def test_scope_cannot_attach_a_side_effect_based_only_on_the_same_subject():
            "handling": "assess", "conversation_answer": False}
     decision = GroundedOwnershipCandidate.model_validate(raw)
     assert decide(decision, Q, [candidate()]).outcome == "independent"
+
+
+@pytest.mark.parametrize("focused,ambiguous", [(False, False), (True, False), (True, True)])
+async def test_auto_focus_does_not_crowd_out_the_third_historical_candidate(
+    tmp_path, monkeypatch, focused, ambiguous,
+):
+    from dynamic_graph import ModelResponse
+
+    monkeypatch.setenv("KAREN_OWNERSHIP_DECISION", "on")
+    store = TaskStore(tmp_path)
+    focus_id, portrait_id, comparison_id, topic_id, foreign_id = (
+        "feed0001", "feed0002", "feed0003", "feed0004", "feed0005",
+    )
+    title_focus = "整理本周海运新闻"
+    title_portrait = "沈言做过哪些研究？"
+    title_comparison = "沈言和程明的观点有何不同？"
+    title_topic = "研究青岚遗址的发现、分期与传播"
+    question = "讲解青岚文化名称的由来"
+    evidence = "青岚文化考古研究围绕青岚遗址及同类遗存。"
+    seed(store, focus_id, title_focus, "汇总航运和贸易政策。")
+    seed(store, portrait_id, title_portrait, "沈言也研究青岚文化。")
+    seed(store, comparison_id, title_comparison, "两人都曾研究青岚文化。")
+    seed(store, topic_id, title_topic, evidence)
+    seed(store, foreign_id, "别的项目的青岚文化档案", "另一个项目的片段", project="private")
+
+    # Reproduce the recorded shortlist ranks without depending on keyword
+    # weights. The production projection, validation and admission still run.
+    scores = {title_portrait: 30, title_comparison: 20, title_topic: 10}
+    def rank(_cues, session, *, query):
+        q, a = session.messages[:2]
+        return (scores[q.content], [{
+            "answer_index": 1, "question": q.content, "answer": a.content,
+        }]) if q.content in scores else (0, [])
+
+    monkeypatch.setenv("KAREN_TASK_OWNERSHIP", "shadow")
+    monkeypatch.setattr("karen.task.interaction.implicit_task_evidence", rank)
+
+    class Router(FakeModelClient):
+        async def generate(self, request):
+            self.requests.append(request)
+            if request.role != "intent_router":
+                return ModelResponse(reply("名称和遗址考古沿革有关。"))
+            choices = request.input_data["historical_candidates"]
+            task = next((row for row in choices if row["title"] == title_topic), None)
+            if ambiguous:
+                return ModelResponse({**ownership(ambiguous=True), "history_connections": []})
+            if task is None:
+                return ModelResponse({**ownership(), "history_connections": []})
+            return ModelResponse({
+                **ownership(task["choice"], (1,)), "history_basis": "scope",
+                "history_connections": [{
+                    "answer_index": 1, "input_quote": "青岚文化名称", "prior_quote": evidence,
+                }],
+            })
+
+    model = Router()
+    agent = Karen(intent=IntentRecognizer(model), engine=SimpleNamespace(list_capabilities=lambda: []))
+    manager = TaskManager(agent, store=store)
+    ui = TaskInteraction(manager, IntentSession())
+    ui.focus = focus_id if focused else None
+    try:
+        text = await ui.accept_input(question)
+        await manager.drain()
+        requests = [r for r in model.requests if r.role == "intent_router"]
+        assert len(requests) == 1
+        r = requests[0]
+        assert r.input_data["focused_choice"] == (1 if focused else None)
+        assert [row["title"] for row in r.input_data["historical_candidates"]] == (
+            ([title_focus] if focused else []) + [title_portrait, title_comparison, title_topic]
+        )
+        assert "另一个项目" not in str(r.input_data)
+        assert len(list(store.history(focus_id))) == 1
+        if ambiguous:
+            assert f"/use {topic_id}" in text
+            assert len(list(store.history(topic_id))) == 1
+        else:
+            assert ui.submitted_task_id == topic_id
+            assert list(store.history(topic_id))[-1]["text"] == question
+            assert list(store.history(topic_id))[-1]["state"] == "completed"
+    finally:
+        await manager.close()
+        store.close()

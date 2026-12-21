@@ -35,7 +35,7 @@ from ..message import messages
 from ..observability import Observer
 from ..prompt.prompts import RESPONSE_INSTRUCTION
 from . import prompts as prompt_text
-from .ownership import project_task_ownership
+from .ownership import MAX_GROUNDED_CHOICES, MAX_HISTORY_ALTERNATIVES, project_task_ownership
 from .prompts import (
     CLARITY_REVIEW_INSTRUCTION,
     CLARITY_SYSTEM_INSTRUCTION,
@@ -201,13 +201,13 @@ class UnassignedRoutingCandidate(InputRouting):
 
 
 class HistoricalRoutingCandidate(UnassignedRoutingCandidate):
-    history_owner: int | None = Field(ge=1, le=3)
+    history_owner: int | None = Field(ge=1, le=MAX_HISTORY_ALTERNATIVES)
     history_ambiguous: bool
     history_answer_indices: list[int] = Field(max_length=3)
     history_basis: Literal["direct", "scope"] | None = Field(
         default=None, description="Why the selected historical task applies; null when none is selected.",
     )
-    history_rejected_choice: int | None = Field(default=None, ge=1, le=3)
+    history_rejected_choice: int | None = Field(default=None, ge=1, le=MAX_HISTORY_ALTERNATIVES)
     history_rejection: Literal["different_object", "different_scope", "insufficient_evidence"] | None = None
 
 
@@ -231,6 +231,8 @@ class OwnershipConnection(IntentContract):
 
 
 class GroundedOwnershipCandidate(HistoricalRoutingCandidate):
+    history_owner: int | None = Field(ge=1, le=MAX_GROUNDED_CHOICES)
+    history_rejected_choice: int | None = Field(default=None, ge=1, le=MAX_GROUNDED_CHOICES)
     history_connections: list[OwnershipConnection] = Field(max_length=3)
 
 

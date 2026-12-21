@@ -4,8 +4,8 @@ import re
 from dataclasses import dataclass
 from unicodedata import normalize
 
-from ..intent.ownership import _matches, _query_cues
 from ..context.passages import narrative, passage_excerpt
+from ..intent.ownership import _matches, _query_cues
 
 _FILES = re.compile(
     r"(?<![a-z0-9_.-])([a-z0-9_][a-z0-9_.-]{0,90}\."
@@ -92,7 +92,7 @@ def history_reference(text):
 def matching_answers(reference, session, title):
     found = []
     history = session.messages
-    for i in range(max(1, len(history) - 24), len(history)):
+    for i in range(1, len(history)):
         question, answer = history[i - 1:i + 1]
         if (question.role, answer.role) != ("user", "assistant"):
             continue
@@ -148,7 +148,7 @@ def implicit_task_evidence(cues, session, *, query=""):
     """Rank recent original exchanges by coverage; preserve separate supporting turns."""
     ranked = []
     history = session.messages
-    for i in range(max(1, len(history) - 24), len(history)):
+    for i in range(1, len(history)):
         question, answer = history[i - 1:i + 1]
         if (question.role, answer.role) != ("user", "assistant"):
             continue
@@ -172,6 +172,6 @@ def implicit_task_evidence(cues, session, *, query=""):
         exhibits.append({
             "answer_index": i,
             "question": passage_excerpt(question, cues, query, limit=_HISTORY_EXCERPT_BYTES),
-            "answer": passage_excerpt(answer, cues, query, limit=_HISTORY_EXCERPT_BYTES),
+            "answer": passage_excerpt(answer, cues, query, limit=_HISTORY_EXCERPT_BYTES, ownership=True),
         })
     return sum(cues[term] for term in covered), sorted(exhibits, key=lambda row: row["answer_index"])

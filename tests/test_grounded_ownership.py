@@ -2,13 +2,13 @@ from types import SimpleNamespace
 
 import pytest
 from dynamic_graph import FakeModelClient
+from test_historical_task_routing import ownership, reply, seed
 
 from karen import IntentRecognizer, IntentSession, Karen
 from karen.intent.recognizer import GroundedOwnershipCandidate, Message
 from karen.task import TaskInteraction, TaskManager
 from karen.task.ownership_decision import Candidate, decide
 from karen.task.storage import TaskStore
-from test_historical_task_routing import ownership, reply, seed
 
 Q = "Qt 与 PySide 的回调差异是什么？"
 Q0 = "PySide 的界面回调怎么设计？"
@@ -170,6 +170,87 @@ async def test_auto_focus_does_not_crowd_out_the_third_historical_candidate(
             assert ui.submitted_task_id == topic_id
             assert list(store.history(topic_id))[-1]["text"] == question
             assert list(store.history(topic_id))[-1]["state"] == "completed"
+    finally:
+        await manager.close()
+        store.close()
+
+
+@pytest.mark.parametrize("basis", ["scope", "direct"])
+def test_true_but_generic_echo_cannot_attach_different_objects(basis):
+    current = "语言模型为什么要分词？"
+    q = "怎样做纸质比例模型？"
+    a = "这个模型可以用纸板制作。"
+    source = Candidate(TID, 20, ({"answer_index": 1, "question": q, "answer": a},), (
+        Message(role="user", content=q), Message(role="assistant", content=a),
+    ))
+    raw = proposal(current="模型", old="模型")
+    raw["history_basis"] = basis
+    outcome = decide(GroundedOwnershipCandidate.model_validate(raw), current, [source])
+    assert (outcome.outcome, outcome.reason) == ("clarify", "echo_only_connection")
+
+
+def test_nonlexical_alias_can_have_a_verified_concrete_connection():
+    q = "北门集散站如何安排旧线路？"
+    a = "北门集散站作为临时枢纽连接三条支线。"
+    source = Candidate(TID, 20, ({"answer_index": 1, "question": q, "answer": a},), (
+        Message(role="user", content=q), Message(role="assistant", content=a),
+    ))
+    raw = proposal(current="临时枢纽", old="北门集散站作为临时枢纽连接三条支线")
+    current = "它作为临时枢纽还承担什么功能？"
+    assert decide(GroundedOwnershipCandidate.model_validate(raw), current, [source]).outcome == "attach"
+
+
+def test_a_cited_full_proposition_remains_valid_when_the_user_repeats_it():
+    current = "PySide 封装 Qt 信号和槽，这个结论有依据吗？"
+    decision = GroundedOwnershipCandidate.model_validate(
+        proposal(current="PySide 封装 Qt 信号和槽"),
+    )
+    assert decide(decision, current, [candidate()]).outcome == "attach"
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_only_compared_tasks_can_affect_grounded_admission(tmp_path, ambiguous):
+    from datetime import UTC, datetime
+
+    store = TaskStore(tmp_path)
+    ids = ["adad0001", "adad0002", "adad0003", "adad0004", "adad0005"]
+    seed(store, ids[0], Q0, A0)
+    for i, tid in enumerate(ids[1:], 1):
+        seed(store, tid, f"其他研究 {i}", f"其他研究的材料 {i}")
+    model = FakeModelClient([reply("同一任务的回调解答。")])
+    agent = Karen(intent=IntentRecognizer(model), engine=SimpleNamespace(list_capabilities=lambda: []))
+    manager = TaskManager(agent, store=store)
+    ui = TaskInteraction(manager, IntentSession())
+    ui.focus = ids[0]
+    ranked = []
+    for i, (tid, score) in enumerate(zip(ids, (0, 40, 30, 20, 12), strict=True)):
+        task = manager.tasks[tid]
+        session = manager.session_for(task)
+        ranked.append((score, {"task_id": tid, "turn_no": task.turn_count, "title": task.title},
+                       task, session, [{"answer_index": 1, "question": session.messages[0].content,
+                                        "answer": session.messages[1].content}]))
+    calls = 0
+
+    async def classify(text, slate, recent, waiting, *, focused_choice):
+        nonlocal calls
+        calls += 1
+        assert focused_choice == 1 and len(slate) == 4
+        raw = {**ownership(ambiguous=True), "history_connections": []} if ambiguous else proposal()
+        return GroundedOwnershipCandidate.model_validate(raw)
+
+    try:
+        answer = await ui._select_history_owner(classify, Q, datetime.now(UTC), None, ranked,
+                                                grounded=True, focus_snapshot=ids[0])
+        await manager.drain()
+        assert calls == 1
+        if ambiguous:
+            for tid in ids[:4]:
+                assert f"/use {tid}" in answer
+            assert f"/use {ids[4]}" not in answer
+            assert ui.submitted_task_id is None
+        else:
+            assert ui.submitted_task_id == ids[0]
+            assert list(store.history(ids[0]))[-1]["state"] == "completed"
     finally:
         await manager.close()
         store.close()

@@ -2,10 +2,10 @@ import json
 
 import pytest
 
-from karen.intent.recognizer import IntentSession, Message, HistoricalRoutingCandidate
+from karen.context.passages import narrative
+from karen.intent.recognizer import HistoricalRoutingCandidate, IntentSession, Message
 from karen.task.historical import implicit_task_evidence, implicit_topic_cues
 from karen.task.ownership import adjudicate, recall_exchanges, search_for
-from karen.context.passages import narrative
 
 MACHINERY = json.dumps({"artifacts": [{
     "path": "/synthetic/UNRELATED_DELIVERY_METADATA.json",
@@ -136,13 +136,15 @@ def test_long_ownership_excerpt_obeys_utf8_budget_without_inventing_text(budget,
 
 
 async def test_long_answer_with_delivery_manifest_writes_scope_followup_to_original_id(tmp_path):
-    from dynamic_graph import FakeModelClient, ModelResponse
     from types import SimpleNamespace
+
+    from dynamic_graph import FakeModelClient, ModelResponse
+    from test_historical_task_routing import ownership, reply, seed
+
     from karen import IntentRecognizer, Karen
     from karen.context.todos import TODO_USER_INPUT
     from karen.task import TaskInteraction, TaskManager
     from karen.task.storage import TaskStore
-    from test_historical_task_routing import seed, ownership, reply
 
     target = "了解区域文化的演变"
     answer = ("龙山文化在研究的讨论范围内。\n" + PADDING
@@ -192,3 +194,26 @@ def test_focused_task_uses_same_prose_projection_and_keeps_original_indices():
     assert "按条目分桶" in evidence.messages[1]["content"]
     assert "UNRELATED_DELIVERY_METADATA" not in evidence.messages[1]["content"]
     assert "UNRELATED_DELIVERY_METADATA" in raw.messages[1].content
+
+@pytest.mark.parametrize("subject,query,incidental,proof", [
+    ("青溪台", "介绍下青溪台史前遗址的情况",
+     "其他区域的史前遗址证据有限，青溪台等遗址尚需补充资料。",
+     "青溪台二期转向河谷农业；青溪台三期又出现新区聚落，青溪台的这两期说明了河谷利用的变化。"),
+    ("归档栈", "介绍下归档栈存储系统的情况",
+     "其他存储系统的使用情况各有不同，归档栈等也在清单中。",
+     "归档栈先封存清单再上传对象；归档栈恢复时重读已完成的清单，归档栈因此可恢复部分写入。"),
+    ("TileGate", "Explain the status of the TileGate scheduler",
+     "The status of the scheduler is not in the agenda; TileGate is mentioned among others.",
+     "TileGate leases jobs before enqueueing them; TileGate renews the lease if the queue stalls, and TileGate rejects stale completions."),
+])
+def test_focused_projection_preserves_a_substantive_subtopic(subject, query, incidental, proof):
+    from karen.intent.ownership import project_task_ownership
+
+    answer = (PADDING + "\n\n" + incidental + "\n\n" + proof + "\n\n" + PADDING).strip()
+    s = session("解释这个大主题的变化", answer)
+    projection = project_task_ownership(s.messages, query)
+    excerpt = projection.messages[1]["content"]
+    assert proof in excerpt and subject in excerpt
+    assert len(excerpt.encode()) <= 1024
+    assert projection.candidate_answer_indices == [1]
+    assert s.messages[1].content == answer

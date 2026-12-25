@@ -130,6 +130,8 @@ WARNING_LABEL = "提示"
 
 DIAGNOSTIC_LABEL = "诊断"
 
+SOURCE_REFERENCE_ITEM = "- {references} {source}"
+
 SOURCE_ITEM = "- {source}：{text}"
 
 LIMITATION_ITEM = "- {description}"

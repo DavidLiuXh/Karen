@@ -16,7 +16,7 @@ from langchain_deepseek import ChatDeepSeek
 from langchain_ollama import OllamaEmbeddings
 from pydantic import TypeAdapter
 
-from ..prompt.prompts import RESPONSE_INSTRUCTION
+from ..prompt.prompts import RESPONSE_INSTRUCTION, SOURCE_PRESENTATION_INSTRUCTION
 from ..tools.output_contracts import prefer_count_contracts
 from .evidence_handoff import SOURCE_GUIDANCE, has_wire_reference, pack_evidence_handoff
 from .planner_schemas import (
@@ -27,6 +27,7 @@ from .planner_schemas import (
 )
 from .prompts import (
     FINAL_DELIVERY_PLANNING,
+    FOCUSED_DELIVERY_FIELDS,
     LOCAL_EDIT_PLANNING,
     PDF_DOWNLOAD_PLANNING,
     PLANNER_BINDING_REPAIR,
@@ -144,11 +145,15 @@ class KarenWorkerModel:
     async def generate(self, request):
         if request.role != "worker":
             return await self.model.generate(request)
-        request = replace(
-            request,
-            system_instruction=f"{request.system_instruction}\n{WORKER_SCHEMA_RULE}",
-        )
         props = request.output_schema.get("properties", {})
+        final_delivery = (
+            isinstance(props, dict) and set(props) == {"answer", "evidence", "limitations"}
+            and getattr(request, "direct_delivery", False)
+        )
+        guidance = f"{request.system_instruction}\n{WORKER_SCHEMA_RULE}"
+        if final_delivery:
+            guidance += f"\n{SOURCE_PRESENTATION_INSTRUCTION}\n{FOCUSED_DELIVERY_FIELDS}"
+        request = replace(request, system_instruction=guidance)
         packed = None
         if (
             self.pack_final_evidence and getattr(request, "direct_delivery", False)

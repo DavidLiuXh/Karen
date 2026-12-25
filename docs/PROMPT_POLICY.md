@@ -67,3 +67,7 @@ Karen 发给 Planner 的 GoalSpec 视图在单轮、无需保留澄清台账且�
 直接回应和目标复核仍核对原始证据。草稿及其覆盖清单均可接受时，复核可省略覆盖清单，程序沿用草稿并重新执行覆盖校验。需要更正清单时返回完整清单，答复或目标需要更正时仍走修订。
 
 已有执行图只收到单节点输入绑定错误时，局部修复使用专用指令和原有绑定范围校验。其他规划失败沿用常规修复。
+
+## Answer-first delivery
+
+Use a compact source index only when every evidence row has a matching citation number in a complete answer. Preserve full structured evidence, limitations and partial-result behavior. The final standard worker receives the shared prose guidance without an extra model call.

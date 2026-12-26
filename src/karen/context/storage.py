@@ -410,6 +410,10 @@ class Storage:
     def source(self, evidence: Evidence, allowed_events: dict[str, ContextEvent]) -> SourceRef:
         event = allowed_events.get(evidence.event_id)
         pointer = evidence.pointer
+        if re.fullmatch(r"payload(?:\.[A-Za-z_][A-Za-z_0-9]*)+", pointer):
+            pointer = "/" + pointer.replace(".", "/")
+        elif pointer.startswith("payload/"):
+            pointer = "/" + pointer
         if event is None or "/memory" in pointer:
             raise ValueError("INVALID_SOURCE_EVENT")
         try:
@@ -429,7 +433,7 @@ class Storage:
             raise ValueError("SOURCE_TEXT_REQUIRES_QUOTE")
         if quote not in value:
             quote = restore_bold_quote(value, quote)
-        return self.source_ref(event, evidence.pointer, quote)
+        return self.source_ref(event, pointer, quote)
 
     def source_ref(self, event: ContextEvent, pointer: str, quote: str | None = "") -> SourceRef:
         """Assign provenance from the captured event, never model-generated metadata."""
@@ -493,20 +497,17 @@ class Storage:
                 )
             ]
 
-    def save_batch(self, extractions, model_info):
+    def finish_batch_extraction(self, extractions, extractor_models, unresolved=()):
         with self.connection() as conn:
             conn.executemany(
                 "UPDATE write_jobs SET derived='extracting',extraction=?,model_info=? "
                 "WHERE event_id=? AND derived='batched'",
-                [(extraction.model_dump_json(), model_info, event_id)
+                [(extraction.model_dump_json(), encode({"extractor": extractor_models[event_id]}), event_id)
                  for event_id, extraction in extractions.items()],
             )
-
-    def unbatch_events(self, event_ids):
-        with self.connection() as conn:
             conn.executemany(
                 "UPDATE write_jobs SET derived='pending' WHERE event_id=? AND derived='batched'",
-                [(event_id,) for event_id in event_ids],
+                [(event_id,) for event_id in unresolved],
             )
 
     def next_job(self):

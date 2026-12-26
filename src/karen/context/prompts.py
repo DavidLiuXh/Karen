@@ -276,6 +276,17 @@ events 若已缩小，只据其中的新事件及邻近定位上下文提取；�
 不能重复非法值；修复事实核验时不得伪造变化、匹配关系、来源或改变用户事实。
 """
 
+EXTRACTION_EVIDENCE_REPAIR = """
+invalid_evidence 标记待修复的来源。核对真实事件 ID 和 JSON Pointer，字符串使用连续引文，非文本值使用 quote=null；
+仅从本次提供的事件取证，找不到支持时省略候选。若反馈指出动作状态非法，使用 schema 允许的状态或省略状态。
+"""
+
+BATCH_ENTRY_EVIDENCE_REPAIR = EXTRACTION_EVIDENCE_REPAIR + """
+validation_error.invalid_entries 按 event_id 列出本次需要修复的条目。
+只为 new_event_ids 返回每条一个完整结果；其他事件仅作此前的证据背景，不重提取。
+保留原草稿中能核验的事实、摘要与待办；仅修正错误，勿借用后续事件。
+"""
+
 VERIFICATION_EVIDENCE_REPAIR = """
 反馈 EXISTING_FACT_NOT_MATCHED 的 matching_facts 指明已占用的同键槽位。
 依据证据改为合适的已有事实操作；若候选语义与该槽位不同、合并了多个属性或不能准确匹配，

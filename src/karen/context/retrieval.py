@@ -693,7 +693,24 @@ class Retriever:
                     rank_state, "memory_rerank", rank_instruction + prompt_text.HISTORY_SELECTION_REPAIR,
                     inputs, Ranking,
                 )
-            if sorted(r.memory_id for r in ranking.ranking) != sorted(primary):
+            requested = set(primary)
+            returned = {r.memory_id for r in ranking.ranking}
+            omitted = requested - returned
+            missing_count = len(omitted)
+            # Allow exactly one omission only when at least 90% are ranked,
+            # and keep the full fallback for an omitted fusion leader or named fact.
+            if (
+                len(returned) != len(ranking.ranking)
+                or not returned <= requested
+                or (missing_count and (
+                    missing_count != 1 or len(requested) < 10
+                    or bool(omitted.intersection(primary[:3]))
+                    or any(
+                        state["memories"][related].fact_key in analysis.needed_fact_keys
+                        for mid in omitted for related in state["bundles"][mid]
+                    )
+                ))
+            ):
                 raise ValueError("INVALID_RERANK_IDS")
             events = {e.event_id: e for e in state["anchors"] if e.event_id in allowed_event_ids}
             if len(set(ranking.selected_event_ids)) != len(ranking.selected_event_ids):
@@ -709,6 +726,11 @@ class Retriever:
                 raise ValueError("UNEXPECTED_HISTORY")
             if not analysis.uses_external_history and ranking.history_status != "none":
                 raise ValueError("UNRELATED_HISTORY")
+            if missing_count:
+                degraded.append("RERANK_PARTIAL_UNVERIFIED")
+                self.service.observer.emit("memory.rerank.partial", data={
+                    "returned": len(returned), "requested": len(requested),
+                })
         except Exception as error:
             self.report_degradation("RERANK_FAILED_FUSION_ORDER", error)
             # Preserve the existing fused order and label it; no invented precision.
@@ -753,6 +775,12 @@ class Retriever:
                 row[1] != "relevant",
                 memories[row[0]].anchor_source().source_role != "user",
             ))
+        omissions = set()
+        if "RERANK_PARTIAL_UNVERIFIED" in degraded and "RERANK_FAILED_FUSION_ORDER" not in degraded:
+            returned = {r.memory_id for r in ranking.ranking}
+            # Never assign a model relevance or rank to an omitted candidate.
+            omissions = set(state["primary"]) - returned
+            ranked.extend((mid, "unverified", None) for mid in state["primary"] if mid in omissions)
         for mid, relevance, rank in ranked:
             layer = memories[mid].layer
             if root_counts[layer] >= root_limits[layer]:
@@ -770,7 +798,7 @@ class Retriever:
                         rerank_rank=rank,
                         vector_score=score.get("vector_score"),
                         bm25_rank=score.get("bm25"),
-                        evidence_only=evidence_only(
+                        evidence_only=mid in omissions or evidence_only(
                             memories[related], analysis, query.current_time_utc
                         ),
                     )
@@ -852,10 +880,10 @@ class Retriever:
             source_memories = [
                 memories[related]
                 for mid, _, _ in ranked
-                if memories[mid].layer == "m2"
+                if memories[mid].layer == "m2" and mid not in omissions
                 for related in state["bundles"][mid]
             ]
-            source_memories.extend(hit.memory for hit in m1)
+            source_memories.extend(hit.memory for hit in m1 if not (omissions and hit.relevance == "unverified"))
             refs, seen_sources = [], set()
             # Give each ranked record a source before taking additional sources
             # from a dense summary. A single record must not consume every locator.

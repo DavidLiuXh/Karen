@@ -67,6 +67,11 @@ class MemoryValidationError(ValueError):
         self.feedback = {"code": code, **details}
 
 
+class BatchEvidenceRepair(MemoryValidationError):
+    def __init__(self, failures):
+        super().__init__("INVALID_BATCH_ENTRY_EVIDENCE", invalid_entries=failures)
+
+
 class Extractor:
     def __init__(self, storage: Storage, model: ModelClient, background_ready, io, embed, observer):
         self.storage = storage
@@ -103,7 +108,7 @@ class Extractor:
         graph.add_edge("commit", END)
         self.graph = graph.compile()
 
-    async def call(self, role, instruction, inputs, schema, *, validate=None):
+    async def call(self, role, instruction, inputs, schema, *, validate=None, parse=None):
         await self.background_ready()
         request = ModelRequest(
             role=role,
@@ -120,6 +125,7 @@ class Extractor:
                 payload = None
                 repair_instruction = REPAIR
                 truncated = False
+                scoped_repair = False
                 try:
                     await self.background_ready()
                     response = await self.model.generate(
@@ -129,9 +135,12 @@ class Extractor:
                         )
                     )
                     payload = response.payload
-                    result = schema.model_validate(payload)
-                    if validate is not None:
-                        result = await validate(result)
+                    if parse is not None:
+                        result = await parse(payload, response.response_metadata.get("model"))
+                    else:
+                        result = schema.model_validate(payload)
+                        if validate is not None:
+                            result = await validate(result)
                     return result, response.response_metadata.get("model")
                 except ModelCallError as error:
                     if error.code not in {"MODEL_RESPONSE_INVALID", "MODEL_RESPONSE_TRUNCATED"}:
@@ -181,20 +190,41 @@ class Extractor:
                     feedback = getattr(error, "feedback", {"code": str(error)})
                     if role == "memory_verify":
                         repair_instruction += prompt_text.VERIFICATION_EVIDENCE_REPAIR
+                    elif isinstance(error, BatchEvidenceRepair):
+                        scoped_repair = True
+                        repair_instruction += prompt_text.BATCH_ENTRY_EVIDENCE_REPAIR
                     if attempt:
                         raise ModelCallError("MODEL_RESPONSE_INVALID",
                             "Memory evidence repair exhausted", details={"validation": feedback},
                         ) from error
                 repair_inputs = dict(inputs)
-                # Only the new event is extracted. On content failure, reduce
-                # preceding locating context instead of resubmitting twelve full
-                # events and a potentially huge failed response. Source validation
-                # still checks original persisted events; no partial output is accepted.
-                if role == "memory_extract" and len(inputs.get("events", [])) > 4:
-                    new_id = inputs["new_event_id"]
-                    earlier = [e for e in inputs["events"] if e["event_id"] != new_id]
-                    current = [e for e in inputs["events"] if e["event_id"] == new_id]
-                    repair_inputs["events"] = [*earlier[-3:], *current]
+                if scoped_repair:
+                    failed = set(feedback["invalid_entries"])
+                    repair_inputs["new_event_ids"] = [
+                        event_id for event_id in inputs["new_event_ids"] if event_id in failed
+                    ]
+                    # Only events at or before the latest failed entry are
+                    # admissible evidence for any repaired entry. Keep that
+                    # prefix verbatim, including earlier valid entries as context.
+                    end = max(i for i, e in enumerate(inputs["events"]) if e["event_id"] in failed)
+                    repair_inputs["events"] = inputs["events"][:end + 1]
+                    if "todo_local_dates" in inputs:
+                        repair_inputs["todo_local_dates"] = {
+                            k: v for k, v in inputs["todo_local_dates"].items() if k in failed
+                        }
+                    payload = {"events": [e for e in payload["events"] if e["event_id"] in failed]}
+                elif role == "memory_extract" and len(inputs.get("events", [])) > 4:
+                    new_ids = set(inputs.get("new_event_ids") or [inputs["new_event_id"]])
+                    events = inputs["events"]
+                    background = [e["event_id"] for e in events if e["event_id"] not in new_ids]
+                    if "new_event_ids" in inputs:
+                        keep = new_ids | set(background[-3:])
+                        repair_inputs["events"] = [e for e in events if e["event_id"] in keep]
+                    else:
+                        recent = set(background[-3:])
+                        repair_inputs["events"] = [
+                            e for e in events if e["event_id"] in recent
+                        ] + [e for e in events if e["event_id"] in new_ids]
                 if truncated:
                     repair_inputs["previous_response_truncated"] = True
                 previous = encode(payload) if isinstance(payload, (dict, list)) else payload
@@ -205,7 +235,9 @@ class Extractor:
                     "memory.model_repair",
                     data={"model_role": role, "validation_error": feedback, "next_attempt": 2,
                           "original_events": len(inputs.get("events", [])),
-                          "repair_events": len(repair_inputs.get("events", []))},
+                          "repair_events": len(repair_inputs.get("events", [])),
+                          **({"repair_entries": len(repair_inputs["new_event_ids"])}
+                             if scoped_repair else {})},
                 )
                 request = replace(
                     request,
@@ -249,6 +281,7 @@ class Extractor:
             "/payload/inputs/a_share_trade_date",
             "/payload/inputs/us_market_session_date",
             "/payload/inputs/local_datetime",
+            "/payload/inputs/workflow_parameters/date",
         }:
             value = self._visible_source_value(event, pointer)
             if not isinstance(value, str) or len(value) > 32:
@@ -366,32 +399,110 @@ class Extractor:
             if event_id in event_ids:
                 prefixes[event_id] = prefix.copy()
 
-        async def validate(batch):
-            if sorted(entry.event_id for entry in batch.events) != sorted(event_ids):
+        checked = {}
+        checked_models = {}
+        repair_ids = None
+
+        async def validate(batch, model_name, schema_failures=None):
+            nonlocal repair_ids
+            expected_ids = event_ids if repair_ids is None else repair_ids
+            failures = dict(schema_failures or {})
+            if sorted([entry.event_id for entry in batch.events] + list(failures)) != sorted(expected_ids):
                 raise ValueError("INVALID_EXTRACTION_BATCH_EVENTS")
-            return {
-                entry.event_id: await self.check_extraction(
-                    entry, events[entry.event_id], prefixes[entry.event_id]
-                )
-                for entry in batch.events
-            }
+            valid = {}
+            for entry in batch.events:
+                event_id = entry.event_id
+                try:
+                    valid[event_id] = await self.check_extraction(
+                        entry, events[event_id], prefixes[event_id],
+                    )
+                except MemoryValidationError as error:
+                    failures[event_id] = error
+            if failures:
+                if repair_ids is not None:
+                    # Each entry is already schema- and provenance-validated.
+                    # Do not lose independently valid repairs if a sibling still fails.
+                    checked.update(valid)
+                    checked_models.update(dict.fromkeys(valid, model_name))
+                    raise next(iter(failures.values()))
+                if not valid or any(captures_todos(events[key]) for key in failures):
+                    # Without clean rows there is nothing to save. Todo updates
+                    # can also depend on titles inferred from earlier batch rows.
+                    raise next(iter(failures.values()))
+                checked.update(valid)
+                checked_models.update(dict.fromkeys(valid, model_name))
+                repair_ids = [event_id for event_id in event_ids if event_id in failures]
+                raise BatchEvidenceRepair({key: error.feedback for key, error in failures.items()})
+            checked_models.update(dict.fromkeys(valid, model_name))
+            return {**checked, **valid}
 
         inputs = {"new_event_ids": event_ids, "events": self.extraction_inputs(events.values())}
         capture = await self.todo_inputs(inputs, (events[event_id] for event_id in event_ids))
+        schema = TodoBatchExtraction if capture else BatchExtraction
+
+        async def parse(payload, model_name):
+            try:
+                batch = schema.model_validate(payload)
+            except ValidationError as error:
+                # Scope only errors confined to independent extraction fields
+                # inside a complete, unambiguous batch envelope.
+                if not isinstance(payload, dict) or set(payload) != {"events"}:
+                    raise
+                rows = payload["events"]
+                if not isinstance(rows, list) or not all(
+                    isinstance(row, dict) and type(row.get("event_id")) is str for row in rows
+                ):
+                    raise
+                row_ids = [row["event_id"] for row in rows]
+                expected_ids = event_ids if repair_ids is None else repair_ids
+                if len(row_ids) != len(expected_ids) or set(row_ids) != set(expected_ids):
+                    raise
+                schema_errors = {}
+                for item in error.errors(include_input=False, include_url=False):
+                    loc = item["loc"]
+                    if (
+                        len(loc) < 3 or loc[0] != "events" or type(loc[1]) is not int
+                        or not 0 <= loc[1] < len(rows) or loc[2] not in {"facts", "summaries"}
+                    ):
+                        raise
+                    schema_errors.setdefault(row_ids[loc[1]], []).append({
+                        "path": list(loc[2:]), "type": item["type"],
+                    })
+                if not schema_errors:
+                    raise
+                broken = {
+                    key: MemoryValidationError("INVALID_BATCH_ENTRY_SCHEMA", validation=items)
+                    for key, items in schema_errors.items()
+                }
+                if len(broken) == len(rows) or any(captures_todos(events[key]) for key in broken):
+                    raise
+                batch = schema.model_validate({
+                    "events": [row for row in rows if row["event_id"] not in broken],
+                })
+                return await validate(batch, model_name, broken)
+            return await validate(batch, model_name)
+
         try:
-            extractions, name = await self.call(
+            extractions, _ = await self.call(
                 "memory_extract", prompt_text.EXTRACT_BATCH + (prompt_text.EXTRACT_TODOS if capture else ""),
-                inputs, TodoBatchExtraction if capture else BatchExtraction, validate=validate,
+                inputs, schema, parse=parse,
             )
         except ModelCallError as error:
             if error.code not in {"MODEL_RESPONSE_INVALID", "MODEL_RESPONSE_TRUNCATED"}:
                 raise
-            await self.io(self.storage.unbatch_events, event_ids)
+            # TODO mutations can depend on earlier entries. Keep their original
+            # fallback and sequence semantics rather than committing a subset.
+            preserved = {} if capture else checked
+            unresolved = [event_id for event_id in event_ids if event_id not in preserved]
+            await self.io(
+                self.storage.finish_batch_extraction, preserved, checked_models, unresolved,
+            )
             self.observer.emit("memory.extract_batch_fallback", data={
-                "reason": error.code, "event_count": len(event_ids),
+                "reason": error.code, "event_count": len(unresolved),
+                "preserved_entries": len(preserved),
             })
             return
-        await self.io(self.storage.save_batch, extractions, encode({"extractor": name}))
+        await self.io(self.storage.finish_batch_extraction, extractions, checked_models)
 
     async def extract(self, state):
         event_id = state["event_id"]

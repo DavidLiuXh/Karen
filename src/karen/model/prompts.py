@@ -68,11 +68,15 @@ Coverage notes are for the follow-up decision; the full evidence carries the sam
 limitations to synthesis without repeating those notes.
 """
 
+FOCUSED_DELIVERY_FIELDS = """除非用户明确要求详细来源分析或特定格式，answer 聚焦问题和结论，引用用行内链接或对应 evidence 的编号。
+不要把证据摘录或清单复制进 answer。limitations 只列影响判断的实质缺口，不重复正文已交代的限制；保留契约要求的字段。"""
+
+
 FINAL_DELIVERY_PLANNING = """
 
 若规划包含撰写面向用户正文的节点，把以下要求写进该节点的 instruction，
 使其无需读取 GoalSpec.context 也能执行：
-""" + ANSWER_PRESENTATION_INSTRUCTION + "\n"
+""" + ANSWER_PRESENTATION_INSTRUCTION + "\n" + FOCUSED_DELIVERY_FIELDS + "\n"
 
 
 PLANNER_RESPONSE_WITHOUT_RECALL = """用用户要求的语言和粒度直接交付，明确约束与否定限定优先于默认值和适用偏好。

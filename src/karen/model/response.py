@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from dynamic_graph import RunResult
+from markdown_it import MarkdownIt
 
 from ..message import messages
 from ..tools.pdf_download import CAPABILITY as PDF_DOWNLOAD_CAPABILITY, MAX_DOCUMENTS
@@ -168,6 +169,40 @@ def _completed_file_operations(result: RunResult) -> list[str]:
     return list(dict.fromkeys(operations))
 
 
+_CITATION_NUMBER = re.compile(r"\[([1-9][0-9]{0,7})\]")
+_PUBLIC_REFERENCE = re.compile(r"https?://[^/\s<>\x00-\x1f]+[^\s<>\x00-\x1f]*", re.IGNORECASE)
+
+
+def _compact_source_references(answer: str, evidence: list[dict]) -> list[str] | None:
+    # Only shorten an unambiguous numbered source index. Leave custom source
+    # data, missing/mixed numbering, partial results, and explicit prose intact.
+    if not evidence or any(
+        set(item) != {"source", "text"} or not isinstance(item["text"], str)
+        or not isinstance(item["source"], str) or not _PUBLIC_REFERENCE.fullmatch(item["source"])
+        for item in evidence
+    ):
+        return None
+    numbers = set()
+    for block in MarkdownIt().parse(answer):
+        inside_link = False
+        for token in block.children or ():
+            if token.type == "link_open":
+                inside_link = True
+            elif token.type == "link_close":
+                inside_link = False
+            elif token.type == "text" and not inside_link:
+                numbers.update(int(n) for n in _CITATION_NUMBER.findall(token.content))
+    if numbers != set(range(1, len(evidence) + 1)):
+        return None
+    references = {}
+    for number, item in enumerate(evidence, start=1):
+        references.setdefault(item["source"], []).append(f"[{number}]")
+    return [
+        messages.SOURCE_REFERENCE_ITEM.format(references="".join(labels), source=url)
+        for url, labels in references.items()
+    ]
+
+
 def format_result(result: RunResult) -> str:
     lines = []
     if result.execution_status == "FAILED":
@@ -196,6 +231,11 @@ def format_result(result: RunResult) -> str:
                 isinstance(item, dict) and "source" in item and "text" in item for item in value
             )
         ):
+            if has_answer and result.execution_status == "COMPLETED" and result.output_complete:
+                references = _compact_source_references(answer, value)
+                if references is not None:
+                    lines.extend([messages.SOURCES_LABEL, *references])
+                    continue
             sources = [
                 item for item in value
                 if not has_answer or (

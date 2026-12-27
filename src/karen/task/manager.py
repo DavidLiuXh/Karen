@@ -19,6 +19,7 @@ from ..intent.recognizer import Message
 from ..message import messages
 from ..model.response import format_task_event
 from ..observability import Observer
+from .macos_awake import keep_macos_awake
 from .storage import TaskStorageError
 
 DEFAULT_MAX_CONCURRENT_TASKS = 2
@@ -64,7 +65,10 @@ class TaskEvent:
 
 
 class TaskManager:
-    def __init__(self, agent, *, max_concurrent=DEFAULT_MAX_CONCURRENT_TASKS, observer=None, store=None):
+    def __init__(
+        self, agent, *, max_concurrent=DEFAULT_MAX_CONCURRENT_TASKS, observer=None, store=None,
+        keep_awake=False,
+    ):
         if type(max_concurrent) is not int or max_concurrent < 1:
             raise ValueError("max_concurrent must be a positive integer")
         self.agent = agent
@@ -77,6 +81,7 @@ class TaskManager:
         self._weixin_source_lookup = None
         self._slots = asyncio.Semaphore(max_concurrent)
         self._closed = False
+        self._keep_awake = keep_awake
         self.store = store
         if store is not None:
             for row in store.summaries():
@@ -427,7 +432,10 @@ class TaskManager:
                         raise TaskStorageError("TASK_STORAGE_UNAVAILABLE") from exc
                 task.state = "running"
                 self._observe(task)
-                with self.observer.span("task.turn", task_id=task.task_id, turn_id=turn_id):
+                with (
+                    self.observer.span("task.turn", task_id=task.task_id, turn_id=turn_id),
+                    keep_macos_awake(self._keep_awake, self.observer),
+                ):
                     if resume_run_id is not None:
                         turn = await agent.resume_execution(
                             session, run_id=resume_run_id, task_id=task.task_id, turn_id=turn_id,

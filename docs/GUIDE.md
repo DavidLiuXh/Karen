@@ -243,6 +243,8 @@ TAVILY_API_KEY=your_tavily_api_key
 `DEEPSEEK_API_KEY` is required. Omit `TAVILY_API_KEY` if you do not need web search. Git ignores `.env`.
 Load it explicitly with `uv run --env-file .env ...`, or export the corresponding environment variables in your shell.
 
+On macOS, Karen temporarily prevents idle sleep while a CLI or Weixin task is actively running, for up to 15 minutes per turn. It releases the assertion when the task stops or waits for user input. This does not wake a sleeping Mac, keep the display on, or prevent forced sleep. Restart with `KAREN_MACOS_KEEP_AWAKE=off` to disable it.
+
 ## Usage
 
 ### Start Karen and inspect its behavior

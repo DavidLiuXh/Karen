@@ -394,6 +394,7 @@ async def converse(
         ).strip().lower() == "on",
     )
     observer = create_observer()
+    keep_awake = os.environ.get("KAREN_MACOS_KEEP_AWAKE", "on").strip().lower() == "on"
     async with AsyncExitStack() as resources:
         task_store = None
         if not wechat or cli:
@@ -498,7 +499,7 @@ async def converse(
 
             manager = (TaskManager(
                 create_agent(engine, task_store), max_concurrent=max_concurrent_tasks,
-                observer=observer, store=task_store,
+                observer=observer, store=task_store, keep_awake=keep_awake,
             ) if task_store is not None else None)
             channel = None
             if wechat:
@@ -530,6 +531,7 @@ async def converse(
                         max_concurrent_tasks=max_concurrent_tasks, schedule_model=memory_model,
                         manager=manager if share_tasks_with_weixin else None,
                         task_store=weixin_task_store if not share_tasks_with_weixin else None,
+                        keep_awake=keep_awake,
                     )
                 except (OSError, sqlite3.Error, TaskStorageError) as exc:
                     code = str(exc) if isinstance(exc, TaskStorageError) else "TASK_STORAGE_UNAVAILABLE"

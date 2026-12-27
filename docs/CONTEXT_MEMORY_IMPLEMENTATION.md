@@ -97,7 +97,11 @@ KAREN_MEMORY_CONTEXT_BYTES=12288
 
 Karen 逐条保存用户请求、澄清对话、目标和执行结果。等待澄清的请求不发起抽取；继续执行后，在收到结果、直接回复、失败或显式取消/结束时释放同请求事件。直接回复在生成时入库，渠道实际投递继续留在渠道与观测记录。已渲染的执行答复也保存原文，执行结果事件提供结构化提取来源。
 
-同一请求按时间顺序每批最多 12 条事件，共享一次 `memory_extract` 的输入。每条事件各自提供新增事实、摘要和原文证据，验证、提交及索引仍按事件处理。核验请求只携带事实候选实际引用的事件，保留这些事件在现有大小限制内的原文、时间及范围，以及匹配到的旧事实。超长请求分批，批量响应修复失败可退回逐事件提取。请求一直等待澄清时，m3 原文仍可回查；其新结构化记忆会等到后续收尾，期间跨任务召回可能延迟。进程中断时，已经持久化的收尾标记由后台继续处理；尚未收尾的原文保持待提取状态。
+同一请求按时间顺序每批最多 12 条事件，共享一次 `memory_extract` 的输入。每条事件各自提供新增事实、摘要和原文证据，验证、提交及索引仍按事件处理。核验请求只携带事实候选实际引用的事件，保留这些事件在现有大小限制内的原文、时间及范围，以及匹配到的旧事实。
+
+Oversized requests are split into batches. On an exhausted scoped batch repair, validated rows keep their source and extractor; only unresolved rows return to single-event extraction. TODO batches retain their existing fallback.
+
+请求一直等待澄清时，m3 原文仍可回查；其新结构化记忆会等到后续收尾，期间跨任务召回可能延迟。进程中断时，已经持久化的收尾标记由后台继续处理；尚未收尾的原文保持待提取状态。
 
 ## 数据与一致性
 
@@ -134,6 +138,8 @@ Karen 逐条保存用户请求、澄清对话、目标和执行结果。等待�
 候选容量裁剪后重建来源表，不残留已删除候选的证据。精排失败仍回退融合顺序，最终上下文继续使用存储记录。
 观测事件 `memory.recall.skipped` 记录跳过依据，`memory.rerank.input` 记录候选数、来源数和输入字节数，便于核对效果。
 排序输出保留逐条相关性和历史定位依据，不再要求下游不使用的逐条解释。候选范围、来源、版本关系和历史定位校验不变。
+
+A valid rerank may omit one candidate when it ranks at least 90%, does not omit a top-three fusion candidate or required fact, and passes the existing history checks. The omitted candidate has no semantic rank and cannot expand historical evidence.
 精排输出预算固定从 8192 开始，只有一次模型调用；截断时直接保留融合顺序并标记降级。
 本轮离线测试验证这些边界及输入缩减；20 条独立合成候选在保留相同候选集时，
 精排数据输入从 35,019 字节降至 22,551 字节（减少 35.6%，不含提示词和输出 schema）。

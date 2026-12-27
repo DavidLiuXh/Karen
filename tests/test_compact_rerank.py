@@ -1,6 +1,8 @@
 """Verify rank output compaction without losing historical source grounding."""
 import time
 
+import pytest
+
 from dynamic_graph.models.client import ModelResponse
 from test_context import event, memory, query  # noqa: F401
 
@@ -107,3 +109,78 @@ async def test_rerank_client_swap_preserves_wire_and_decision_guard(memory, monk
     assert "RERANK_FAILED_FUSION_ORDER" in fallback["degraded"]
     assert fallback["primary"] == primary and not fallback["ranking"].ranking
     assert fallback["ranking"].history_status == "unavailable"
+
+
+@pytest.mark.parametrize("case,size", [
+    ("partial", 40), ("many_missing", 40), ("unknown", 40), ("duplicate", 40),
+    ("wrong_history", 40), ("small_slate", 4), ("omitted_leader", 40), ("omitted_required", 40),
+])
+async def test_partial_rerank_preserves_only_verified_history(memory, monkeypatch, case, size):
+    service, _ = memory
+    source = event("已确认的旧任务正文")
+    await service.flush(service.submit(event("我住在北京")))
+    _, stored, _ = service.storage.snapshot()
+    record = next(iter(stored.values()))
+    primary = [f"candidate-{i:02d}" for i in range(size)]
+    calls = []
+
+    async def rank(request):
+        calls.append(request)
+        assert request.input_data["primary_ids"] == primary
+        ids = primary[:-1]
+        if case == "omitted_leader":
+            ids = primary[1:]
+        elif case == "many_missing":
+            ids = ids[:-1]
+        elif case == "unknown":
+            ids = [*ids, "unknown"]
+        elif case == "duplicate":
+            ids = [*ids, ids[0]]
+        return ModelResponse({
+            "ranking": [{"memory_id": key, "relevance": "relevant" if key == ids[-1] else "irrelevant"} for key in reversed(ids)],
+            "history_status": "selected",
+            "selected_event_ids": [source.event_id],
+            "related_request_ids": ["wrong-task" if case == "wrong_history" else source.request_id],
+        })
+
+    monkeypatch.setattr(service.rerank_model, "generate", rank)
+    state = {
+        "primary": primary, "analysis": QueryAnalysis(
+            search_text="测试", dialogue_dependency="needed",
+            needed_fact_keys=["needed"] if case == "omitted_required" else [],
+        ),
+        "degraded": [], "anchors": [source], "bundles": {key: [key] for key in primary},
+        "memories": {key: record.model_copy(update={
+            "memory_id": key, "fact_key": "needed" if key == primary[-1] else "other",
+        }) for key in primary},
+        "query": query("测试"), "deadline": time.monotonic() + 15,
+    }
+    retriever = Retriever(service)
+    result = await retriever.rank(state)
+    assert result["primary"] == primary and len(calls) == 1
+    if case == "partial":
+        assert result["degraded"] == ["RERANK_PARTIAL_UNVERIFIED"]
+        assert result["ranking"].selected_event_ids == [source.event_id]
+        assert result["ranking"].related_request_ids == [source.request_id]
+        assert [r.memory_id for r in result["ranking"].ranking] == list(reversed(primary[:-1]))
+        assembled = (await retriever.assemble({
+            **state, **result, "revision": 0, "discussion_search": False, "index_coverage": {},
+            "scores": {key: {"fusion_rank": idx} for idx, key in enumerate(primary, 1)},
+        }))["result"]
+        assert assembled.history.messages[0]["request_id"] == source.request_id
+        assert assembled.related_request_ids == [source.request_id]
+        assert assembled.m1[-1].evidence_only
+        monkeypatch.setattr(service, "budgets", service.budgets.model_copy(update={"context_max_m1": 1}))
+        limited = (await retriever.assemble({
+            **state, **result, "revision": 0, "discussion_search": False, "index_coverage": {},
+            "scores": {key: {"fusion_rank": idx} for idx, key in enumerate(primary, 1)},
+        }))["result"]
+        assert [hit.memory.memory_id for hit in limited.m1] == [primary[-2]]
+        assert limited.related_request_ids == [source.request_id]
+        assert [(h.memory.memory_id, h.relevance, h.rerank_rank) for h in assembled.m1] == [
+            (primary[-2], "relevant", 1), (primary[-1], "unverified", None),
+        ]
+    else:
+        assert result["degraded"] == ["RERANK_FAILED_FUSION_ORDER"]
+        assert result["ranking"].history_status == "unavailable"
+        assert not result["ranking"].selected_event_ids

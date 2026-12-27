@@ -396,3 +396,7 @@ not implemented yet. See [Gmail access](GMAIL.md) for the API and privacy bounda
 Karen uses `web.read_page` for compact webpage text. Saved workflows that require raw `web.fetch` are skipped and the request follows normal planning. See [webpage extraction](WEB.md).
 
 Use `file.read_text_range` to read only the needed segments of a large local file. Collected research evidence can be passed together to a synthesis node within the model context window.
+
+### Explicit Discover subscriptions
+
+Start the CLI with `--proactive-discovery`. Run `/discover add TOPIC | CRITERIA` (criteria are optional) to follow a public topic; `/discover subscriptions` lists IDs; use `/discover disable ID` or `/discover enable ID`. Karen normally checks a subscribed topic every six hours while running. It sends only matches it can verify from a recent authoritative source, not a digest. Existing notification hours, limits, pause settings, and channel availability still apply. Re-adding the same topic updates its filter; it does not create a second subscription.

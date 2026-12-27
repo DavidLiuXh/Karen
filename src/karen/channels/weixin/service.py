@@ -26,7 +26,7 @@ from .instructions import FILE_DELIVERY_INSTRUCTION
 class WeixinChannel:
     def __init__(self, *, agent, client, store, credentials, initial_session, observer,
                  max_concurrent_tasks=DEFAULT_MAX_CONCURRENT_TASKS, schedule_model=None,
-                 manager=None, task_store=None):
+                 manager=None, task_store=None, keep_awake=False):
         self.agent, self.client, self.store = agent, client, store
         self.credentials, self.observer = credentials, observer
         self.shared_tasks = manager is not None
@@ -39,6 +39,7 @@ class WeixinChannel:
 
         self.manager = (manager if self.shared_tasks else TaskManager(
             agent, max_concurrent=max_concurrent_tasks, observer=observer, store=task_store,
+            keep_awake=keep_awake,
         ))
         self.events = self.manager.events
         if self.manager.store is not None:

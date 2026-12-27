@@ -243,6 +243,8 @@ TAVILY_API_KEY=your_tavily_api_key
 `DEEPSEEK_API_KEY` 必需；不使用网络搜索时可省略 `TAVILY_API_KEY`。`.env` 已被 Git 忽略。
 启动时使用 `uv run --env-file .env ...` 显式加载，也可以在 shell 中导出对应环境变量。
 
+在 macOS 上，CLI 或微信任务实际运行时，Karen 会临时防止空闲休眠，每轮最多 15 分钟。任务停止或等待用户输入时解除。此功能不会唤醒已经休眠的 Mac、保持屏幕亮起或阻止强制休眠。如需关闭，设置 `KAREN_MACOS_KEEP_AWAKE=off` 后重启。
+
 ## 使用
 
 ### 启动并查看运行过程

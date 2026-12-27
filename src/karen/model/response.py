@@ -86,6 +86,8 @@ def _format_inline_items(text: str, *, markdown_lists=False) -> str:
 
 
 def _diagnostic_message(diagnostic) -> str:
+    if diagnostic.code == "MODEL_TIMEOUT" and diagnostic.phase == "planning":
+        return messages.PLANNER_MODEL_TIMEOUT
     if diagnostic.code == "MODEL_INPUT_TOO_LARGE":
         return messages.MODEL_INPUT_TOO_LARGE
     if diagnostic.code != "TOOL_FAILED":

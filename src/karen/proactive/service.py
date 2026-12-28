@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ..message import messages
 from . import prompts
-from .store import DiscoveryStore
+from .store import MAX_ACTIVE_SUBSCRIPTIONS, DiscoveryStore
 
 
 class SearchPlan(BaseModel):
@@ -48,6 +48,34 @@ class Review(BaseModel):
     notification: Opportunity | None
 
 
+class SubscriptionFinding(Opportunity):
+    memory_ids: list[str] = Field(default_factory=list, max_length=0)
+    published_on: date
+    publication_quote: str = Field(min_length=8, max_length=120)
+
+
+class SubscriptionReview(BaseModel):
+    notification: SubscriptionFinding | None
+
+
+_PUBLICATION_DATE = re.compile(
+    r"(?<![0-9])([0-9]{4})(?:[-/.]|年)([0-9]{1,2})(?:[-/.]|月)([0-9]{1,2})(?:日)?(?![0-9])"
+)
+
+
+def _valid_publication(result, content, today):
+    quote = result.publication_quote.strip()
+    if not today - timedelta(days=2) <= result.published_on <= today or quote not in content:
+        return False
+    matches = _PUBLICATION_DATE.findall(quote)
+    if len(matches) != 1:
+        return False
+    try:
+        return date(*(int(part) for part in matches[0])) == result.published_on
+    except ValueError:
+        return False
+
+
 class EntryReview(BaseModel):
     available: bool
 
@@ -69,6 +97,33 @@ class ProactiveDiscovery:
         parts = text.split(maxsplit=2)
         action = parts[1] if len(parts) > 1 else "status"
         value = parts[2].strip() if len(parts) > 2 else ""
+        if action == "add" and value:
+            topic, separator, criteria = value.partition("|")
+            topic = " ".join(topic.split())
+            criteria = criteria.strip() if separator else messages.PROACTIVE_SUB_DEFAULT
+            if (not 1 <= len(topic) <= 64 or not 1 <= len(criteria) <= 180
+                    or "|" in criteria or re.search(r"://|@|[\x00-\x1f\x7f]", value)):
+                return messages.PROACTIVE_SUB_INVALID
+            work_id = self.state.add_subscription(topic, criteria, self.clock().timestamp())
+            if work_id is None:
+                return messages.PROACTIVE_SUB_LIMIT.format(limit=MAX_ACTIVE_SUBSCRIPTIONS)
+            return messages.PROACTIVE_SUB_ADDED.format(id=work_id, topic=topic, criteria=criteria)
+        if action == "subscriptions" and not value:
+            rows = self.state.subscriptions()
+            return "\n".join(messages.PROACTIVE_SUB_ROW.format(
+                id=row["id"], topic=row["topic"], criteria=row["criteria"],
+                state=messages.PROACTIVE_SUB_ENABLED if row["enabled"] else messages.PROACTIVE_SUB_DISABLED,
+            ) for row in rows) if rows else messages.PROACTIVE_SUB_EMPTY
+        if action in {"enable", "disable"} and value:
+            state = self.state.set_subscription_enabled(value, action == "enable", self.clock().timestamp())
+            if state == "unknown":
+                return messages.PROACTIVE_SUB_UNKNOWN
+            if state == "limit":
+                return messages.PROACTIVE_SUB_LIMIT.format(limit=MAX_ACTIVE_SUBSCRIPTIONS)
+            return messages.PROACTIVE_SUB_CHANGED.format(
+                id=value, state=messages.PROACTIVE_SUB_ENABLED if action == "enable"
+                else messages.PROACTIVE_SUB_DISABLED,
+            )
         settings = self.state.settings()
         if action in {"pause", "resume"} and not value:
             self.state.setting("paused", "1" if action == "pause" else None)
@@ -134,12 +189,19 @@ class ProactiveDiscovery:
         settings = self.state.settings()
         return "paused" not in settings and not self._muted(topic, settings)
 
+    def _work_allowed(self, work):
+        data = work["data"]
+        return self._allowed(data.get("topic", "")) and (
+            not data.get("subscription_id") or self.state.active_subscription_work(work)
+        )
+
     def _versions_match(self, data, profile):
         return all(key in profile and profile[key]["revision"] == revision
                    for key, revision in data.get("versions", {}).items())
 
     async def check(self, notify, *, desktop=None):
         profile = {}
+        subscription_checked = False
         try:
             now = self.clock()
             today = now.astimezone(self.timezone)
@@ -154,11 +216,12 @@ class ProactiveDiscovery:
                 )
                 if work is None:
                     break
+                subscription_checked = subscription_checked or bool(work["data"].get("subscription_id"))
                 with self.observer.span("proactive.check") as outcome:
                     await self._advance(work, profile, now, notify, desktop, outcome)
         except (OSError, sqlite3.Error, ValidationError) as exc:
             self.observer.emit("proactive.failed", status="failed", data={"type": type(exc).__name__})
-        return bool(profile)
+        return bool(profile) or subscription_checked
 
     def _in_window(self, local, settings):
         if "hours" not in settings:
@@ -170,7 +233,7 @@ class ProactiveDiscovery:
     async def _advance(self, work, profile, now, notify, desktop, outcome):
         stamp = now.timestamp()
         stage, data = work["stage"], work["data"]
-        if not self._allowed(data.get("topic", "")):
+        if not self._work_allowed(work):
             self.state.transition(work, "pending" if stage == "pending" else stage, stamp + 30)
             return
         if not self._versions_match(data, profile):
@@ -207,7 +270,7 @@ class ProactiveDiscovery:
             self.state.transition(work, "expired", now.timestamp())
             return
         settings = self.state.settings()
-        if not self._allowed(data.get("topic", "")) or not self._in_window(local, settings):
+        if not self._work_allowed(work) or not self._in_window(local, settings):
             self.state.transition(work, "pending", now.timestamp() + 30)
             return
         text = data["notice"] + "\n" + messages.PROACTIVE_WHY.format(id=work["id"])
@@ -297,7 +360,11 @@ class ProactiveDiscovery:
         stamp = now.timestamp()
         local_time = now.astimezone(self.timezone).isoformat(timespec="minutes")
         data = work["data"]
+        subscription = bool(data.get("subscription_id"))
+        today = now.astimezone(self.timezone).date()
         query = data["query"]
+        if subscription:
+            query += f" after:{(today - timedelta(days=3)).isoformat()}"
         context = SimpleNamespace(deadline=time.monotonic() + 25)
         domain = data.get("domain", "")
         queries = [query]
@@ -308,7 +375,7 @@ class ProactiveDiscovery:
             queries.insert(0, recent if len(recent) <= 128 and "after:" not in query else targeted)
         urls = []
         for search_query in queries:
-            if not self._allowed(data["topic"]):
+            if not self._work_allowed(work):
                 self.state.transition(work, "search", stamp + 30)
                 return "paused"
             results = await self.search({"query": search_query, "max_results": 3}, context)
@@ -329,7 +396,7 @@ class ProactiveDiscovery:
                     continue
             if urls:
                 break
-        if not self._allowed(data["topic"]):
+        if not self._work_allowed(work):
             self.state.transition(work, "search", stamp + 30)
             return "paused"
         pages = await asyncio.gather(
@@ -342,17 +409,28 @@ class ProactiveDiscovery:
                 raise next(error for error in pages if isinstance(error, BaseException))
             self._search_again(work, stamp)
             return "skipped"
-        if not self._allowed(data["topic"]):
+        if not self._work_allowed(work):
             self.state.transition(work, "search", stamp + 30)
             return "paused"
-        review = await self._model("proactive_verify", prompts.VERIFY, {
-            "now": local_time, "topic": data["topic"], "profile": profile, "pages": evidence,
-        }, Review)
+        if subscription:
+            review = await self._model("proactive_subscription_verify", prompts.SUBSCRIPTION_VERIFY, {
+                "now": local_time, "topic": data["topic"], "criteria": data["criteria"], "pages": evidence,
+            }, SubscriptionReview)
+        else:
+            review = await self._model("proactive_verify", prompts.VERIFY, {
+                "now": local_time, "topic": data["topic"], "profile": profile, "pages": evidence,
+            }, Review)
+        if not self._work_allowed(work):
+            self.state.transition(work, "search", stamp + 30)
+            return "paused"
         result = review.notification
         if result is None or result.page >= len(evidence) or not set(result.memory_ids) <= profile.keys():
             self._search_again(work, stamp)
             return "skipped"
         source = evidence[result.page]
+        if subscription and not _valid_publication(result, source["content"], today):
+            self._search_again(work, stamp)
+            return "skipped"
         if (result.quote.strip() not in source["content"] or len(result.quote.strip()) < 12
                 or re.search(r"://|[\x00-\x1f\x7f]", result.finding + result.reason)):
             self.state.transition(work, "stopped", stamp)
@@ -371,11 +449,11 @@ class ProactiveDiscovery:
             if not valid_action:
                 self.state.transition(work, "stopped", stamp)
                 return "skipped"
-            if not self._allowed(data["topic"]):
+            if not self._work_allowed(work):
                 self.state.transition(work, "search", stamp + 30)
                 return "paused"
             entry = await self.fetch({"url": action_url}, SimpleNamespace(deadline=time.monotonic() + 10))
-            if not self._allowed(data["topic"]):
+            if not self._work_allowed(work):
                 self.state.transition(work, "search", stamp + 30)
                 return "paused"
             availability = await self._model("proactive_entry", prompts.ENTRY, {
@@ -386,10 +464,11 @@ class ProactiveDiscovery:
             if not availability.available:
                 self._search_again(work, stamp)
                 return "skipped"
-        current = await asyncio.to_thread(self._profile, self.clock())
-        if current != profile:
-            self.state.transition(work, "stopped", stamp)
-            return "skipped"
+        if not subscription:
+            current = await asyncio.to_thread(self._profile, self.clock())
+            if current != profile:
+                self.state.transition(work, "stopped", stamp)
+                return "skipped"
         expires = work["expires"]
         if result.expires_on:
             expires = min(expires, self._end_of_day(result.expires_on))
@@ -421,5 +500,8 @@ class ProactiveDiscovery:
         return "pending" if pending else "duplicate"
 
     def _search_again(self, work, stamp):
+        if work["data"].get("subscription_id"):
+            self.state.transition(work, "stopped", stamp)
+            return
         due = stamp + 86400
         self.state.transition(work, "search" if due < work["expires"] else "stopped", due)

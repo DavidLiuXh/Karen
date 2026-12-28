@@ -393,3 +393,7 @@ uv run ruff check .
 Karen 使用 `web.read_page` 获取精简正文。依赖原始 `web.fetch` 的已保存流程会跳过，本轮请求走正常规划。详见[网页正文提取](WEB.md)。
 
 大本地文件通过 `file.read_text_range` 按需分段读取。收集的研究证据可以在模型上下文窗口内一并交给汇总节点。
+
+### 手动添加主动发现关注
+
+用 `--proactive-discovery` 启动 CLI 后，可输入 `/discover add 考古 | 仅重大考古发现，不发日报`。条件可以省略。`/discover subscriptions` 查看关注及 ID，`/discover disable ID` 停用，`/discover enable ID` 恢复。同一主题再次添加会更新条件，不创建第二条。Karen 运行时通常每六小时复查，有近期权威来源且符合条件才通知；不做汇总，仍受现有通知时段、限额和渠道可用性限制。

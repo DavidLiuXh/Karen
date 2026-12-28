@@ -3,6 +3,9 @@
 import json
 from uuid import uuid4
 
+SUBSCRIPTION_INTERVAL = 6 * 3600
+MAX_ACTIVE_SUBSCRIPTIONS = 5
+
 
 class DiscoveryStore:
     def __init__(self, storage):
@@ -11,6 +14,10 @@ class DiscoveryStore:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS discovery_settings (
                     key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS discovery_subscriptions (
+                    id TEXT PRIMARY KEY, topic_key TEXT NOT NULL UNIQUE, topic TEXT NOT NULL,
+                    criteria TEXT NOT NULL, enabled INTEGER NOT NULL, next_due REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS discovery_work (
                     id TEXT PRIMARY KEY, stage TEXT NOT NULL, due REAL NOT NULL,
@@ -46,6 +53,103 @@ class DiscoveryStore:
             else:
                 db.execute("INSERT OR REPLACE INTO discovery_settings VALUES (?,?)", (key, value))
 
+    def subscriptions(self):
+        with self.storage.connection() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM discovery_subscriptions ORDER BY enabled DESC, topic_key"
+            )]
+
+    def add_subscription(self, topic, criteria, now):
+        key = topic.casefold()
+        with self.storage.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM discovery_subscriptions WHERE topic_key=?", (key,),
+            ).fetchone()
+            if existing and existing["enabled"] and existing["criteria"] == criteria:
+                return existing["id"]
+            if not (existing and existing["enabled"]) and db.execute(
+                "SELECT count(*) FROM discovery_subscriptions WHERE enabled=1"
+            ).fetchone()[0] >= MAX_ACTIVE_SUBSCRIPTIONS:
+                return None
+            if existing:
+                work_id = existing["id"]
+                self._stop_subscription_work(db, work_id)
+                db.execute(
+                    "UPDATE discovery_subscriptions SET criteria=?,enabled=1,next_due=? WHERE id=?",
+                    (criteria, now, work_id),
+                )
+            else:
+                work_id = uuid4().hex[:12]
+                db.execute(
+                    "INSERT INTO discovery_subscriptions VALUES (?,?,?,?,1,?)",
+                    (work_id, key, topic, criteria, now),
+                )
+            return work_id
+
+    @staticmethod
+    def _stop_subscription_work(db, subscription_id):
+        where = ("json_extract(data, '$.subscription_id')=? "
+                 "AND stage IN ('search','pending','sending')")
+        db.execute("DELETE FROM discovery_events WHERE work_id IN ("
+                   "SELECT id FROM discovery_work WHERE " + where +
+                   " AND json_extract(data, '$.terminal_accepted') IS NULL)", (subscription_id,))
+        db.execute("UPDATE discovery_work SET stage='stopped',lease=NULL WHERE " + where,
+                   (subscription_id,))
+
+    def set_subscription_enabled(self, subscription_id, enabled, now):
+        with self.storage.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT enabled FROM discovery_subscriptions WHERE id=?",
+                             (subscription_id,)).fetchone()
+            if row is None:
+                return "unknown"
+            if bool(row["enabled"]) == enabled:
+                return "saved"
+            if enabled and db.execute(
+                "SELECT count(*) FROM discovery_subscriptions WHERE enabled=1"
+            ).fetchone()[0] >= MAX_ACTIVE_SUBSCRIPTIONS:
+                return "limit"
+            if not enabled:
+                self._stop_subscription_work(db, subscription_id)
+            db.execute("UPDATE discovery_subscriptions SET enabled=?,next_due=? WHERE id=?",
+                       (enabled, now, subscription_id))
+            return "saved"
+
+    @staticmethod
+    def _enqueue_subscriptions(db, now):
+        rows = db.execute(
+            "SELECT * FROM discovery_subscriptions WHERE enabled=1 AND next_due<=? "
+            "ORDER BY next_due,id", (now,),
+        ).fetchall()
+        for row in rows:
+            if db.execute(
+                "SELECT 1 FROM discovery_settings WHERE key=?", ("mute:" + row["topic_key"],),
+            ).fetchone():
+                continue
+            subscription_id = row["id"]
+            running = db.execute(
+                "SELECT 1 FROM discovery_work WHERE stage='search' "
+                "AND json_extract(data, '$.subscription_id')=? LIMIT 1", (subscription_id,),
+            ).fetchone()
+            if running:
+                continue
+            data = {"subscription_id": subscription_id, "topic": row["topic"],
+                    "criteria": row["criteria"], "query": row["topic"], "versions": {}}
+            db.execute(
+                "INSERT INTO discovery_work(id,stage,due,expires,data) VALUES (?,'search',?,?,?)",
+                (f"sub-{uuid4().hex[:12]}", now, now + 36 * 3600,
+                 json.dumps(data, ensure_ascii=False)),
+            )
+            db.execute("UPDATE discovery_subscriptions SET next_due=? WHERE id=?",
+                       (now + SUBSCRIPTION_INTERVAL, subscription_id))
+
+    def active_subscription_work(self, work):
+        with self.storage.connection() as db:
+            return db.execute(
+                "SELECT 1 FROM discovery_work WHERE id=? AND lease=?", (work["id"], work["lease"]),
+            ).fetchone() is not None
+
     def claim(self, day, now, day_end, allow_delivery, allow_search):
         with self.storage.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -61,18 +165,13 @@ class DiscoveryStore:
             if allow_search:
                 db.execute("INSERT OR IGNORE INTO discovery_work(id,stage,due,expires) VALUES "
                            "(?,'plan',?,?)", (day, now, day_end))
-            eligible = []
-            if allow_delivery:
-                eligible.append("pending")
-            if allow_search:
-                eligible.extend(("plan", "search"))
-            if not eligible:
-                return None
-            placeholders = ",".join("?" for _ in eligible)
+            self._enqueue_subscriptions(db, now)
             row = db.execute(
-                f"SELECT * FROM discovery_work WHERE stage IN ({placeholders}) AND due<=? "
+                "SELECT * FROM discovery_work WHERE due<=? AND ("
+                "(? AND stage='pending') OR (? AND stage IN ('plan','search')) OR "
+                "(stage='search' AND json_extract(data, '$.subscription_id') IS NOT NULL)) "
                 "ORDER BY CASE stage WHEN 'pending' THEN 0 WHEN 'search' THEN 1 ELSE 2 END, due LIMIT 1",
-                (*eligible, now),
+                (now, allow_delivery, allow_search),
             ).fetchone()
             if row is None:
                 return None
@@ -87,7 +186,8 @@ class DiscoveryStore:
         with self.storage.connection() as db:
             rows = db.execute(
                 "SELECT data FROM discovery_work WHERE stage IN ('search','pending','sending') "
-                "AND expires>? ORDER BY due LIMIT 20",
+                "AND expires>? AND json_extract(data, '$.subscription_id') IS NULL "
+                "ORDER BY due LIMIT 20",
                 (now,),
             )
             return [json.loads(row["data"]) for row in rows]
@@ -103,6 +203,7 @@ class DiscoveryStore:
                 versions = json.dumps(data["versions"])
                 ongoing = db.execute(
                     "SELECT 1 FROM discovery_work WHERE stage IN ('search','pending','sending') "
+                    "AND json_extract(data, '$.subscription_id') IS NULL "
                     "AND json_extract(data, '$.topic_key')=? AND expires>? "
                     "AND json(json_extract(data, '$.versions'))=json(?)",
                     (data["topic_key"], now, versions),

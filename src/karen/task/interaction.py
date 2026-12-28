@@ -327,12 +327,34 @@ class TaskInteraction:
         return self.accept(text, received_at=received_at, source=source, routing=routing,
                            historical_task_id=task.task_id)
 
+    def _list_waiting_replies(self):
+        lines = []
+        for task in self.manager.tasks.values():
+            if task.closed or task.state != "waiting":
+                continue
+            lines.append(messages.TASK_LIST_ITEM.format(
+                task_id=task.task_id, state=messages.TASK_STATE_LABELS["waiting"], title=task.title,
+            ))
+            session = task.session
+            if session is None and self.manager.store is not None:
+                try:
+                    # A listing must not load a session into the live task or change focus.
+                    session = self.manager.store.session(task.task_id)
+                except (OSError, sqlite3.Error, TaskStorageError, ValueError):
+                    continue
+            if session is not None:
+                lines.extend(messages.TASK_WAITING_QUESTION.format(question=question)
+                             for question in session.questions)
+        return "\n".join(lines) or messages.TASK_WAITING_EMPTY
+
     async def accept_input(self, text, *, received_at=None, source=None):
         """Resolve ordinary follow-ups before admitting work to a task."""
         self.submitted_source = None
         self.submitted_task_id = None
         self.conversation_turn = None
         self.conversation_state = None
+        if text.split(maxsplit=1)[:1] == ["/waiting"]:
+            return self.accept(text)
         received_at = received_at or datetime.now(UTC)
         agent = self.routing_agent or self.manager.agent
         chat_available = callable(getattr(agent, "answer_conversation", None))
@@ -560,6 +582,8 @@ class TaskInteraction:
             if not receipt["accepted"]:
                 return messages.WORKFLOW_EXTRACT_REJECTED.format(reason=receipt["reason"])
             return messages.WORKFLOW_EXTRACT_QUEUED.format(job_id=receipt["job_id"])
+        if command == "/waiting":
+            return messages.TASK_WAITING_USAGE if rest else self._list_waiting_replies()
         if command == "/tasks":
             if rest not in {"", "列表", "list"}:
                 return messages.TASK_LIST_USAGE

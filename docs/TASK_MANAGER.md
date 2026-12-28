@@ -131,3 +131,7 @@ Karen 直接用现有文件工具写入并用 SHA-256 校验，不调用模型�
 自然语言示例：「把刚才的回答原样保存到 /tmp/答复.md」。也支持按当前对话中唯一完全匹配的
 原始问题标题指明来源，例如「将之前“仰韶文化的分期”的回答保存到/tmp」，此时使用题目作为 Markdown 文件名。
 来源不明确、目标已存在、转换格式、范围不符时沿用原流程；文件权限、审核和持久任务记录仍由原执行引擎处理。
+
+### Waiting for clarification
+
+Use `/waiting` to list open tasks waiting for a user reply, with IDs, titles, and pending questions. It does not change the selected task, resume a task, or consume a held input; pending approvals are not included.

@@ -330,6 +330,7 @@ CLI 默认注册并授权当前可用能力；Tavily 未配置时仅搜索工具
 | `file.read_text` / `file.write_text` | 读取 `/tmp` 下最多 24,000 字节或写入最多 1 MiB 的 UTF-8 文本；覆盖须显式指定 |
 | `file.read_text_range` | 分段读取 `/tmp` 下的 UTF-8 文本，每段最多 24,000 字节，并返回下一段偏移 |
 | `browser.open_local_page` | 请求默认浏览器打开 `/tmp` 下已有的 HTML；打开请求成功不等于渲染成功 |
+| `browser.open_urls` | 批量请求本机默认浏览器打开明确选中的 HTTP(S) 链接（最多16个）；一次审核显示完整网址，仅确认打开请求，不保证加载或渲染 |
 
 自定义接入可传入 `ExecutionPolicy` 限定能力白名单，模型不能自行扩大权限。当前没有执行中暂停并等待用户确认的流程。
 

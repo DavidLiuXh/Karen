@@ -157,6 +157,11 @@ def adjudicate(decision, visible, hidden_score=None):
         return Ownership("clarify", "unshown_competitor")
     if decision.schedule_reminder or decision.capability_question or decision.weixin_message:
         return Ownership("independent", "separate_action")
+    if decision.history_basis == "result":
+        if (decision.input_types != ["task_request"] or decision.handling != "assess"
+                or decision.conversation_answer):
+            return Ownership("clarify", "result_requires_action_assessment")
+        return Ownership("attach", "result_confirmed", owner - 1, indices)
     if decision.history_basis == "scope":
         read_only_question = decision.input_types == ["question"] and (
             (decision.handling == "respond" and decision.conversation_answer)

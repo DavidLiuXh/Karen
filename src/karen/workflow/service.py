@@ -744,7 +744,7 @@ class ReusableWorkflows:
         goal_data["context"] = {
             key: value
             for key, value in run.goal.context.items()
-            if key in {"constraints", "timezone", "time_context", "reference_time_utc"}
+            if key in {"constraints", "timezone", "time_context", "reference_time_utc", "delivery_scope"}
         }
         data = {
             "request": run.text,
@@ -911,7 +911,9 @@ class ReusableWorkflows:
             )
         # Keep goal input values for exact source reconstruction, but not old context/history.
         clean_goal = run.goal.model_copy(
-            update={"context": {}, "request_id": None, "parent_run_id": None}
+            update={"context": (
+                {"delivery_scope": "lookup"} if run.goal.context.get("delivery_scope") == "lookup" else {}
+            ), "request_id": None, "parent_run_id": None}
         )
         workflow_id = prior.workflow_id if prior else uuid4().hex
         definition = Definition(

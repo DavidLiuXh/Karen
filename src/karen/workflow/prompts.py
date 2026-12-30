@@ -118,7 +118,10 @@ other criteria or future results. New preferences, ambiguous praise or requested
 are not acceptance. User approval cannot override structural errors or observed failures.
 Do not accept the final assistant assertion as independent proof of tool side effects.
 Do not mark unknown as supported to enable a workflow."""
-MATCH = """Match one enabled workflow only if its purpose, output, scope, side effects,
+MATCH = """Do not inflate a bounded lookup into a research workflow just because the topic matches.
+A workflow must match the current caller's requested delivery and depth, including when prior
+requests on the same topic required more detail.
+Match one enabled workflow only if its purpose, output, scope, side effects,
 exclusions and fixed_inputs fit the entire current request and relevant constraints.
 Set compatible=false for no clear fit or any requested change to fixed behavior or steps.
 Return only declared parameters with their original types. Prefer explicit current values,

@@ -1,6 +1,20 @@
 """Model instructions owned by the intent recognition module."""
 
-from ..prompt.prompts import RESPONSE_EVIDENCE_INSTRUCTION, RESPONSE_INSTRUCTION
+from ..prompt.prompts import DELIVERY_SCOPE_INSTRUCTION, RESPONSE_EVIDENCE_INSTRUCTION, RESPONSE_INSTRUCTION
+
+DELIVERY_SCOPE_DESCRIPTION = (
+    "lookup: bounded read-only retrieval of existing facts/resources where the desired deliverable is "
+    "a concise result or usable links, not analysis, exhaustive coverage, an audit, or external/local action. "
+    "standard: all other requests, mixed deliverables, or uncertainty. Choose per current request, "
+    "not by topic, length, past task, or whether external evidence is needed."
+)
+DELIVERY_GOAL_RULE = DELIVERY_SCOPE_INSTRUCTION + """
+根据本轮请求填写 delivery_scope，默认 standard。lookup 只用于有限的只读查找，外部资料仍要核实。
+目标与每条成功标准都只能描述用户需要拿到的结果及必要正确性；内部验证不是独立交付项。
+复核时，如果 draft 将未要求的全面查证、权利/许可报告、逐条出处论证、检索日志或额外分析列为成功标准，
+或错误地把需要深入分析、完整清单或实际操作的请求标为 lookup，必须要求修订。
+不因 lookup 降低事实准确性、安全或用户指定的证据/范围要求。
+"""
 
 TASK_GAP_INSTRUCTION = """按以下顺序判断缺口，后面的便利性不能跳过前面的必要条件：
 1. 确定原始请求的交付物、明确约束和必要前提，结合完整澄清链，不自行增加要求。
@@ -15,6 +29,7 @@ TASK_GAP_INSTRUCTION = """按以下顺序判断缺口，后面的便利性不能
    合理默认值或省略均无法解决时，才向用户询问。模板字段完整、更多个性化不等于交付必要。
    默认值不能补造事实、权限或操作对象；占位符不能替代核心内容或真实操作所需定位。
    最近答复明确列出了用户正追问的一组对象时，不能因为各项可取得程度不同而要求用户重新指定任务。
+   若上轮列出一组明确的在线链接，本轮仅要求用浏览器打开、未限定其中某项，可承接整组；若明确只选其中一项且无法定位，才问哪一项。打开请求不等于网页访问验证。
    可按原列表逐项核对；对公开、无需登录付费、且工具支持的内容先处理，报告未取得项目及原因。
    如果只可执行其中一项、涉及授权或超出工具能力，明确具体缺口；不要把摘要或页面链接当作已取得原件。
 4. 只有仍有可行解释时，才判断是否需要唯一选择。多个解释结果相同，或可简短并列而完整
@@ -81,7 +96,11 @@ constraints 和用户提供的 inputs。目标须保留用户要求的交付物�
 output_schema 描述执行结果，根必须为 object；一般任务省略它以使用引擎默认的
 answer/evidence/limitations 格式；明确需要结构化结果时给出对应 schema。
 user_context.cli_file_deliveries 为 true 且本轮要求新建或修改文件并将其交付时，使用包含
-answer（字符串）和 files（字符串数组）的输出 schema；files 必须绑定本轮成功写入且应交付的文件路径，
+answer（字符串）和 files（字符串数组）的输出 schema；
+若本轮明确只要求用浏览器打开已知在线链接，目标是发出打开请求并报告各链接结果，不额外要求检索、下载或验证渲染。
+保留已确定的完整 URL（来自本轮原话或选定的旧答），不要因多个链接属于同一组而重新询问全部网址；若仅选择其中一个且不能确定，澄清具体项。
+这种仅打开链接的任务可自定义 output_schema：根为 object，唯一 required 属性 browser_launches 为对象数组，每项含 url（string）和 status（string，enum=["requested","failed","unconfirmed","not_requested"]），每层对象禁止额外属性。若还有其他交付要求，保留其他字段。
+files 必须绑定本轮成功写入且应交付的文件路径，
 不包含仅阅读、打开或作为中间步骤的文件。保留用户要求的其他结构化字段。
 Schema 仅支持 type/properties/required/additionalProperties/items/enum、数值上下界、
 字符串或数组长度、description、$defs 和 $ref。不要生成执行计划或工具调用。
@@ -201,7 +220,7 @@ GOAL_EVIDENCE_INSTRUCTION = """
 部分覆盖不能推为完整结果。内部诊断仅在影响交付或用户要求时进入目标。
 """
 
-INTENT_SYSTEM_INSTRUCTION += GOAL_EVIDENCE_INSTRUCTION
+INTENT_SYSTEM_INSTRUCTION += GOAL_EVIDENCE_INSTRUCTION + "\n" + DELIVERY_GOAL_RULE
 
 GOAL_REVIEW_INSTRUCTION = """复核 draft 中的临时目标。
 messages、user_context、time_context 和 memory 是原始证据；draft 是待审查的模型产物，不能当成新证据。
@@ -252,7 +271,12 @@ handling=assess：任务请求、需要外部信息或操作的咨询、复杂�
 
 TASK_OWNERSHIP_SCOPE_RULES = """
 判断承接要看任务整体的目标和实质讨论过的对象，不要求紧接最后一轮、复用已有结论或沿用旧交付物。
-direct：追问、比较、核对或处理旧问答里的具体对象、结论或产物。
+direct：追问、比较、核对旧问答里的具体对象、结论或处理既有产物。
+result：本轮要求对旧答已提供的具体结果执行新的操作。先解析操作对象，再判归属，最后独立选择执行方式。旧任务不必已经做过这种操作。
+用户可以只说动作而省略宾语；紧接当前答复时，若该答复提供了实质可处理的结果，先用语境恢复宾语。这是对同一结果的操作，不是新目标。
+例如刚得到一组网页、文件、数据、草稿或候选资料，接着要求打开、下载、转换、整理或校验，旧答提供操作对象，即属 result；不能因旧任务只做了查询、没有做过此动作就拒绝。
+旧任务中只出现同一动作但对象不同，不构成承接。若一个任务内有多个可能目标，先确定任务归属，再在原任务内澄清操作对象；只有任务之间的具体指向无法区分才澄清归属。
+result 只决定上下文来源，不表示本轮操作已授权、可执行或已完成。按本轮请求重新评估对象、工具能力和权限；不推断收件人、文件路径、账号或其他未指定的关键参数。
 scope：本轮从新角度询问任务已经明确纳入、且旧问答实质讨论过的对象，所问仍在该研究范围内。
 例如先研究某工程师对某类水坝设计的具体贡献，再问该工程师在这类水坝研究中的地位和主要成就，是范围承接；问其家庭、或碰巧提到的另一位工程师，不是。
 先看旧问答本身研究什么；仅有同名、同领域、举例、清单条目或顺带提及不算实质讨论。若本轮改问另一领域或独立目标，则用 new。
@@ -330,8 +354,9 @@ recent_conversation 是同一通道上一组无任务 ID 的问答，只有短�
 若清楚承接这组问答，且没有合理的待办归属，返回 task_relation=new（即不接入待办）：
 - 只需上下文和常识即可答：recent_followup=answer、conversation_answer=true。
 - 本轮明确要求联网或核对外部资料：recent_followup=lookup、handling=assess、input_types 仅含 task_request。
+- 本轮明确要求对该答复的具体结果执行操作：recent_followup=action、handling=assess、input_types 仅含 task_request；新任务带入原问答作为对象证据，不把旧答当操作许可。
 上轮的回答是要核对的材料，不是已证实事实。lookup 只用于信息查询，不用于发消息、改文件、提醒或其他操作。
-独立问题、其他操作或不能确定归属时，recent_followup=none。若上一组问答与某条待办都可能是所指，
+独立问题、不指向这组结果的操作或不能确定归属时，recent_followup=none。若上一组问答与某条待办都可能是所指，
 仍返回 continue、assess，让渠道确认。不要因为待办存在，就把明确指向刚才问答的查询归给待办。
 """
 
@@ -448,7 +473,7 @@ REVIEW_SYSTEM_INSTRUCTION = """你是 Karen 的独立复核模块。以本轮用
 GOAL_REVIEW_SYSTEM_INSTRUCTION = (
     REVIEW_SYSTEM_INSTRUCTION + MEMORY_CONTEXT_INSTRUCTION
     + GOAL_CONTEXT_INSTRUCTION + EVIDENCE_COVERAGE_INSTRUCTION
-    + GOAL_EVIDENCE_INSTRUCTION + "\n" + ANALYSIS_GOAL_INSTRUCTION
+    + GOAL_EVIDENCE_INSTRUCTION + "\n" + ANALYSIS_GOAL_INSTRUCTION + "\n" + DELIVERY_GOAL_RULE
 )
 DIRECT_RESPONSE_REVIEW_SYSTEM_INSTRUCTION = (
     REVIEW_SYSTEM_INSTRUCTION + RESPONSE_EVIDENCE_INSTRUCTION + EVIDENCE_COVERAGE_INSTRUCTION
@@ -568,32 +593,47 @@ SHARED_TEXT_INPUT_INSTRUCTION = """
 
 OWNERLESS_CHOICE_INSTRUCTION = """
 这是无焦点时唯一的归属规则。比较实际提供的历史候选、最近无任务对话、待澄清问题以及独立新输入；未提供的来源不是候选。先判归属，再决定处理方式，能直接回答不等于独立。
-- 不在回答待澄清任务，不等于是一条独立请求；继续核对其他已提供的来源。若本轮确实补充待澄清问题，或不同来源竞争且无法区分，填 task_relation=continue、handling=assess、input_types 含 task_control，让入口保留输入。不要指定待澄清编号，也不要返回 cancel。
-- 独立请求用 task_relation=new。继续明确提供的最近自由对话时，若 schema 含 recent_followup，按该字段区分直接答或查外部资料；若没有该字段且没有待澄清任务，task_relation=continue 只表示承接最近对话，不表示归入旧任务。
+- 不在回答待澄清任务，不等于是一条独立请求；继续核对其他已提供的来源。待澄清列表是后台尚未完成的事项，不代表用户当前在回答它们。只有本轮提供了某个待澄清问题实际需要的新信息、明确纠正其要求或明确恢复该任务，才构成待澄清承接。复述原操作、共有动词、代词或省略宾语本身不是所缺信息。在当前结果足以解释本轮指代时，不让仅有相关动作的后台待澄清任务抢占。
+若本轮确实补充待澄清问题，或不同来源竞争且无法区分，填 task_relation=continue、handling=assess、input_types 含 task_control，让入口保留输入。不要直接指定要执行的待澄清任务，也不要返回 cancel。
+- 独立请求用 task_relation=new。继续明确提供的最近自由对话时，若 schema 含 recent_followup，按该字段区分直接答、查外部资料或处理该答复的结果；若没有该字段且没有待澄清任务，task_relation=continue 只表示承接最近对话，不表示归入旧任务。
 """
 
 HISTORICAL_TASK_OWNERSHIP_INSTRUCTION = OWNERLESS_CHOICE_INSTRUCTION + TASK_OWNERSHIP_SCOPE_RULES + """
-historical_candidates 是已完成的历史任务，是本次候选而不是推荐归属；recent_conversation 是最近无任务问答，waiting_tasks 是待澄清问题。若疑似补充待澄清问题，保持 recent_followup=none，history_owner=null。
+historical_candidates 是已完成的历史任务，是本次候选而不是推荐归属；recent_conversation 是最近无任务问答，waiting_tasks 是未获答复的后台问题，不是当前任务。先比较各来源提供的具体对象、结果和缺口，只有确实补充某个待澄清问题且没有可核对的其他承接，才保持 recent_followup=none、history_owner=null。
 - 检验 scope 时，拿开恰好包含本轮答案的那句话，问旧任务是否仍明确把该对象纳入研究。若另一任务对它作了专题讨论，优先专题任务；两边都实质讨论且本轮不能区分，则澄清，不凭排序选择。
 - 没有“上次”等字样也可承接；允许异名、简称和合理省略。若本轮明确另起话题、最近无任务对话已足以解释，或是在回答待澄清任务，不选已完成任务。
-- 唯一且有原文依据：history_owner 填候选 choice，history_answer_indices 填能证明承接或范围的 1 至 3 个 answer_index（不要猜），history_basis 填 direct 或 scope，history_ambiguous=false，task_relation=continue。未选择时 history_basis=null。scope 必须是 input_types 仅含 question；能可靠直答用 respond、conversation_answer=true，需要外部取证用 assess、conversation_answer=false。
+- 唯一且有原文依据：history_owner 填候选 choice，history_answer_indices 填能证明承接或范围的 1 至 3 个 answer_index（不要猜），history_basis 填 direct、scope 或 result（操作已有答复的具体结果），history_ambiguous=false，task_relation=continue。未选择时 history_basis=null。result 必须是 input_types 仅含 task_request、handling=assess、conversation_answer=false；scope 必须是 input_types 仅含 question；能可靠直答用 respond、conversation_answer=true，需要外部取证用 assess、conversation_answer=false。
 - 多项具体线索都说得通且不能安全区分：history_owner=null、history_answer_indices=[]、history_ambiguous=true。仅仅相关、证据不足或独立请求：history_owner=null、history_answer_indices=[]、history_ambiguous=false。
-- 最近无任务问答只有在确实补足本轮对象、范围或指代时才承接，词相似不算。只需上下文和常识即可答时填 recent_followup=answer、conversation_answer=true；明确要求联网核对该回答时填 recent_followup=lookup、handling=assess、input_types 仅含 task_request。两者均用 task_relation=new、history_owner=null；lookup 不用于写文件、发消息、提醒或其他操作。其余 recent_followup=none。
+- 最近无任务问答只有在确实补足本轮对象、范围或指代时才承接，词相似不算。只需上下文和常识即可答时填 recent_followup=answer、conversation_answer=true；明确要求联网核对该回答时填 recent_followup=lookup、handling=assess、input_types 仅含 task_request。若明确要求对最近答复中的具体产物执行操作，填 recent_followup=action、handling=assess、input_types 仅含 task_request。三者均用 task_relation=new、history_owner=null；lookup 不用于操作，action 不用于专门的提醒或微信直接发送入口。其余 recent_followup=none。
 - 历史、最近对话和待澄清任务都没有可核对的承接时，才按独立请求填 task_relation=new、history_owner=null、recent_followup=none。若有候选，指出最接近的实际 choice 作为 history_rejected_choice；对象不同填 different_object，目标或范围不同填 different_scope，材料不足以判断填 insufficient_evidence。不猜编号。
 - 归属与执行方式分开。直接概念追问用 question/respond；要求联网核实、改文件或执行其他操作仍按普通规则 assess，不能只因它来自旧任务或沿用旧授权便直接执行。不能取消旧任务，不延续旧工作指令。只按 Schema 返回路由，不回答本轮问题。
 """
 
 GROUNDED_OWNERSHIP_INSTRUCTION = """
-本次是所有候选共用的归属判断。focused_choice 若非空，只标记入口当前任务，不是结论；与独立召回的历史候选平等比较。
+本次是所有候选共用的归属判断。focused_choice 若非空，标记当前已完成并有答复的对话任务，与独立召回的历史候选比较。
+它的最近一问一答是解释紧接的省略、指代和结果操作的自然语境；并不阻止用户明确回到其他任务或另起请求。waiting_tasks 即使只有一项也不是当前焦点。
 先找当前问法与哪组原始问答有具体连接，再比较范围。旧问答不必已经回答本轮问题：若旧答明确介绍
 两个对象之间的评价、比较、协作或其他具体联系，本轮追问那两个对象的关系或该联系的来源，是 direct，
 不是因为「关系没讲完」就判目标不同。相反，同名、同领域或只是分别出现在清单里都不能建立联系。
 优先能解释为什么会这样追问的原始片段；只有多个候选都有具体且不可区分的连接才澄清。
 若原始任务明确研究所问对象本身，原文体现与本轮所问方面的具体连接，可按 scope 承接新的只读角度；无须旧问答已经回答。
 旧任务的标题可以比本轮更宽。若旧答对本轮所问对象给出具体事实、分期、机制或比较，且这些内容用于旧任务的研究，它可以是实质子题；不要求它是标题或原问题的唯一主体。仅列名、举例而不展开、顺带提及或者同领域，不算实质子题。若用户明确另开，或请求的是与旧讨论不同的独立目标，仍不归入旧任务。用原文核对对象和目标，不只看共享词。
+对本轮操作请求优先比较已有答复中可作为操作对象的原文，而不是比较旧任务曾执行过哪些动作。若 focused_choice 的最新问答足以恢复省略的宾语，且没有更明确的其他对象指向，选择该任务的 result；不要因其他历史任务重复了操作动词，或一个答复列出多个同类结果就判独立。只有具体内容/对象的竞争才构成归属歧义。
+result 的 prior_quote 必须来自被选中的助手答复中实际提供的对象、结果或其明确标识，不能只引用旧用户的操作指令。input_quote 可以是本轮省略宾语的操作短语。新的动作仍走 assess；作用范围、操作目标选择、审批由原有评估和执行层判断。
 判归属后独立决定直答还是需要查证，不能因需要查证而拆任务。
 选中任务时，history_connections 对每个 history_answer_indices 位置返回一项：answer_index，对应本轮
 逐字短引文 input_quote，以及该位置的 question 或 answer 中能体现这条连接的逐字连续引文 prior_quote。
-prior_quote 至少有一处包含旧问答中具体讨论的事实、行动、比较或问题范围，不能只重抄本轮已有的名字或短语。不要引用标题、其他候选、裁剪标记或仅凭共同主题拼出联系；不修改标点，不加引号，不用省略号拼接。若只有字面重合但不能核实同一对象和任务目标，不自动归属。
+prior_quote 至少有一处包含旧问答中具体讨论的事实、行动、比较、问题范围或已交付结果，不能只重抄本轮已有的名字或短语。不要引用标题、其他候选、裁剪标记或仅凭共同主题拼出联系；不修改标点，不加引号，不用省略号拼接。若只有字面重合但不能核实同一对象和任务目标，不自动归属。
 没选任务时 history_connections=[]。比较候选时如果明确无关，填最接近的候选及否决类别，不用含糊的不足代替不同范围。
+"""
+
+
+GROUNDED_WAITING_COMPETITION_INSTRUCTION = """
+waiting_tasks 各项 choice 是待澄清列表编号，与 historical_candidates 的 choice 分属不同列表；它们都不是当前焦点。
+分别核对两个来源，不要先因旧任务有待澄清问题就排除当前结果：
+- 先判断本轮是否承接已展示答复的具体结果/对象。若有可靠连接，照常填 history_owner、history_basis、history_connections，不能因待澄清标题使用了同一动作而隐藏这条连接。
+- 再判断本轮是否确实回答某个待澄清问题、纠正其要求或明确恢复那项任务。仅匹配操作类型、主题或不提供所需信息的省略表达不是待澄清连接。例如后台询问待处理文件是什么，而当前答复列出了两份新文件，随后用户要求处理它们：实际对象来自当前答复，后台缺口没有被补足。
+- 只有有具体承接证据时，填 waiting_connection={"choice": 待澄清编号, "question_quote": 原样复制该问题的完整可见文本, "input_quote": 本轮实际回答、纠正或明确恢复它的逐字片段}。否则 waiting_connection=null。不要把模糊的可能性当证据。
+- 仅有待澄清连接时，history_owner=null、task_relation=continue、handling=assess、input_types 含 task_control。 如果有 focused_choice，明确比较并在 history_rejected_choice 填该 choice，只有对象或目标不同（different_object/different_scope）才舍弃焦点；不能用 insufficient_evidence 跳过可见结果。若两种连接都成立，返回双方证据。若历史连接和待澄清连接都真实成立，二者都返回，由程序保留输入并列出候选；并非仅因为两项来自相似领域就填二者。history_ambiguous 用于多个历史候选无法区分。
+- 明确继续最近无任务答复时，如果确有待澄清连接且两者无法区分，则保留输入，不直接执行。明确独立请求或讨论回顾不填 waiting_connection。
 """

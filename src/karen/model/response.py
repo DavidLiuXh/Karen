@@ -5,10 +5,12 @@ import re
 from pathlib import Path
 
 from dynamic_graph import RunResult
+from dynamic_graph.execution.errors import ToolCallError
 from markdown_it import MarkdownIt
 
 from ..message import messages
 from ..tools.pdf_download import CAPABILITY as PDF_DOWNLOAD_CAPABILITY, MAX_DOCUMENTS
+from ..tools.browser import CAPABILITY as BROWSER_OPEN_CAPABILITY, MAX_URLS, STATUSES, validated_urls
 
 # Inline numbered prose starts at a line boundary or after a colon. Later
 # entries follow a semicolon. Preserve code spans and fenced blocks.
@@ -109,7 +111,7 @@ def _diagnostic_message(diagnostic) -> str:
     return diagnostic.message
 
 
-def committed_file_operations(result: RunResult):
+def _committed_operation_records(result: RunResult):
     recording = result.recording or {}
     if recording.get("status") != "complete" or not isinstance(recording.get("path"), str):
         return
@@ -129,8 +131,15 @@ def committed_file_operations(result: RunResult):
             record = json.loads(raw)
             if record["source_node"] != artifact.get("node_id"):
                 continue
-            output = record["output"]
-            if record["capability"] == PDF_DOWNLOAD_CAPABILITY:
+            yield record["capability"], record["output"]
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            continue
+
+
+def committed_file_operations(result: RunResult):
+    for capability, output in _committed_operation_records(result):
+        try:
+            if capability == PDF_DOWNLOAD_CAPABILITY:
                 if not isinstance(output, dict):
                     continue
                 paths, writes = output.get("files"), output.get("written")
@@ -149,12 +158,35 @@ def committed_file_operations(result: RunResult):
             target = output["path"]
             if not isinstance(target, str) or not target or any(ord(c) < 32 for c in target):
                 continue
-            yield record["capability"], output
+            yield capability, output
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             continue
 
 
 FILE_WRITE_CAPABILITIES = {"file.write_text@1.0.0", "file.edit_text@1.0.0"}
+
+
+def _browser_receipt_lines(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_URLS:
+        return None
+    if not all(isinstance(row, dict) and set(row) == {"url", "status"}
+               and isinstance(row["url"], str) and row["status"] in STATUSES for row in value):
+        return None
+    try:
+        if validated_urls([row["url"] for row in value]) != [row["url"] for row in value]:
+            return None
+    except ToolCallError:
+        return None
+    labels = {
+        "requested": lambda url: messages.PARTIAL_BROWSER_REQUESTED.format(path=url),
+        "failed": lambda url: messages.BROWSER_LAUNCH_FAILED.format(url=url),
+        "unconfirmed": lambda url: messages.BROWSER_LAUNCH_UNCONFIRMED.format(url=url),
+        "not_requested": lambda url: messages.BROWSER_LAUNCH_NOT_REQUESTED.format(url=url),
+    }
+    lines = [labels[row["status"]](row["url"]) for row in value]
+    if any(row["status"] == "requested" for row in value):
+        lines.append(messages.BROWSER_LAUNCH_LIMITATION)
+    return lines
 
 
 def _completed_file_operations(result: RunResult) -> list[str]:
@@ -168,6 +200,11 @@ def _completed_file_operations(result: RunResult) -> list[str]:
                 operations.append(messages.PARTIAL_FILE_WRITTEN.format(path=output["path"]))
         elif capability == "browser.open_local_page@1.0.0" and output.get("launch_requested") is True:
             operations.append(messages.PARTIAL_BROWSER_REQUESTED.format(path=output["path"]))
+    for capability, output in _committed_operation_records(result):
+        if capability == BROWSER_OPEN_CAPABILITY and isinstance(output, dict):
+            receipts = _browser_receipt_lines(output.get("browser_launches"))
+            if receipts:
+                operations.extend(receipts)
     return list(dict.fromkeys(operations))
 
 
@@ -205,7 +242,7 @@ def _compact_source_references(answer: str, evidence: list[dict]) -> list[str] |
     ]
 
 
-def format_result(result: RunResult) -> str:
+def format_result(result: RunResult, *, delivery_scope: str = "standard") -> str:
     lines = []
     if result.execution_status == "FAILED":
         completed = _completed_file_operations(result)
@@ -224,6 +261,26 @@ def format_result(result: RunResult) -> str:
     for name, value in result.outputs.items():
         if has_answer and name == "answer":
             continue
+        if name == "browser_launches":
+            # A model-authored state field is not proof of a side effect.
+            # Only show launch receipts from committed browser tool artifacts.
+            committed = []
+            for capability, output in _committed_operation_records(result):
+                if capability == BROWSER_OPEN_CAPABILITY and isinstance(output, dict):
+                    actual = output.get("browser_launches")
+                    if _browser_receipt_lines(actual) is not None:
+                        committed.extend(actual)
+            if committed:
+                for row in committed:
+                    receipt = _browser_receipt_lines([row]) or []
+                    lines.extend(line for line in receipt
+                                 if line != messages.BROWSER_LAUNCH_LIMITATION and line not in lines)
+                if (any(row["status"] == "requested" for row in committed)
+                        and messages.BROWSER_LAUNCH_LIMITATION not in lines):
+                    lines.append(messages.BROWSER_LAUNCH_LIMITATION)
+            if committed != value:
+                lines.append(messages.BROWSER_LAUNCH_RECEIPT_UNVERIFIED)
+            continue
         if name in {"evidence", "limitations"} and value == []:
             continue
         if (
@@ -238,6 +295,19 @@ def format_result(result: RunResult) -> str:
                 if references is not None:
                     lines.extend([messages.SOURCES_LABEL, *references])
                     continue
+            if (delivery_scope == "lookup" and has_answer
+                    and result.execution_status == "COMPLETED" and result.output_complete
+                    and not _CITATION_NUMBER.search(answer)
+                    and all(set(item) == {"source", "text"}
+                            and isinstance(item["source"], str)
+                            and _PUBLIC_REFERENCE.fullmatch(item["source"])
+                            and isinstance(item["text"], str) for item in value)):
+                # Preserve full evidence in RunResult/recording, but don't turn a
+                # simple resource list into a second answer with repeated excerpts.
+                links = list(dict.fromkeys(item["source"] for item in value if item["source"] not in answer))
+                if links:
+                    lines.extend([messages.SOURCES_LABEL, *(f"- {url}" for url in links)])
+                continue
             sources = [
                 item for item in value
                 if not has_answer or (
@@ -253,15 +323,16 @@ def format_result(result: RunResult) -> str:
         elif (
             name == "limitations"
             and isinstance(value, list)
-            and all(isinstance(item, dict) and "description" in item for item in value)
+            and all(isinstance(item, str) or
+                    (isinstance(item, dict) and "description" in item) for item in value)
         ):
+            raw = [item if isinstance(item, str) else item["description"] for item in value]
             descriptions = [
-                str(item["description"]) for item in value
+                str(item) for item in raw
                 if not has_answer or (
-                    isinstance(item["description"], str)
-                    and item["description"].strip()
-                    and item["description"] not in answer
-                    and not re.fullmatch(r"[A-Z][A-Z0-9_]*", item["description"].strip())
+                    isinstance(item, str) and item.strip()
+                    and item not in answer
+                    and not re.fullmatch(r"[A-Z][A-Z0-9_]*", item.strip())
                 )
             ]
             if descriptions:
@@ -320,7 +391,11 @@ def format_task_event(event, *, json_output=False):
     if turn is None:
         return messages.TASK_ERROR.format(code="NO_RESULT")
     if turn.result is not None:
-        return turn.result.model_dump_json(indent=2) if json_output else format_result(turn.result)
+        goal = getattr(turn.session, "goal", None)
+        scope = goal.context.get("delivery_scope", "standard") if goal is not None else "standard"
+        return turn.result.model_dump_json(indent=2) if json_output else format_result(
+            turn.result, delivery_scope=scope,
+        )
     if turn.response is not None:
         return turn.response if json_output else _format_inline_items(turn.response)
     return "\n".join(turn.session.questions)

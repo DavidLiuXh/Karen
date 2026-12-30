@@ -12,6 +12,7 @@ from dynamic_graph.execution.errors import ToolCallError
 
 from ..observability import Observer
 from ..tools.pdf_download import CAPABILITY as PDF_DOWNLOAD_CAPABILITY, MAX_DOCUMENTS
+from ..tools.browser import CAPABILITY as BROWSER_OPEN_CAPABILITY, validated_urls
 
 
 class ExecutionResources:
@@ -26,6 +27,7 @@ class ExecutionResources:
         self._file_roots = {}
         self._external_effects = set()
         self._independent_reads = set()
+        self._independent_effects = {}
         self._temporary_root = Path("/tmp").resolve(strict=True)
 
     @staticmethod
@@ -40,6 +42,11 @@ class ExecutionResources:
 
     def approval_input(self, tool, read_only, inputs):
         """Describe protected calls using the same path boundary as file leases."""
+        if tool == BROWSER_OPEN_CAPABILITY:
+            urls = validated_urls(inputs.get("urls"))
+            # Approval displays the actual targets, rather than just the item
+            # count. The existing bound dispatch hashes both input variants.
+            return {"urls": urls}, {"target": "default browser", "parameter_summary": {"urls": urls}}
         target = None
         root = self._file_roots.get(tool)
         if root is not None:
@@ -88,7 +95,7 @@ class ExecutionResources:
     @asynccontextmanager
     async def run(self, capabilities):
         owner = uuid4().hex
-        managed = self._file_roots.keys() | self._independent_reads
+        managed = self._file_roots.keys() | self._independent_reads | self._independent_effects.keys()
         exclusive = any(
             c.kind in {"tool", "check"} and f"{c.name}@{c.version}" not in managed
             for c in capabilities
@@ -164,6 +171,25 @@ class ExecutionResources:
             raise ValueError("Independent reads must be read-only")
         self._independent_reads.add(f"{definition.name}@{definition.version}")
         return definition
+
+    def independent_effect(self, definition):
+        """Serialize an audited non-file effect without serializing all runs."""
+        if definition.read_only or definition.idempotent:
+            raise ValueError("Independent effects must be non-idempotent side effects")
+        key = f"{definition.name}@{definition.version}"
+        lock = self._independent_effects.setdefault(key, asyncio.Lock())
+        original = definition.handler
+
+        async def guarded(data, context):
+            if self._current.get() is None:
+                raise ToolCallError("RESOURCE_CONTEXT_REQUIRED")
+            async with lock:
+                if context.cancellation_token.cancelled:
+                    raise asyncio.CancelledError
+                return await original(data, context)
+
+        # Not an independent read: the usual approval hook remains mandatory.
+        return replace(definition, handler=guarded, reentrant=False)
 
     def file_tool(self, definition, *, root="/tmp", write=False, external_effects=False):
         """Wrap a known path-based handler; do not infer effects from model output."""

@@ -65,9 +65,9 @@ async def test_lightweight_answer_only_receives_related_pair(followup):
         await manager.close()
 
 
-async def test_explicit_lookup_seeds_new_task_without_touching_waiting_tasks(monkeypatch):
-    query = "联网搜索再确认下这个问题"
-    model = FakeModelClient([decision(), response(DETAIL), decision("lookup", answer=False)])
+@pytest.mark.parametrize("followup,query", [("lookup", "联网搜索再确认下这个问题"), ("action", "把刚才的回答整理成文件")])
+async def test_explicit_lookup_seeds_new_task_without_touching_waiting_tasks(monkeypatch, followup, query):
+    model = FakeModelClient([decision(), response(DETAIL), decision(followup, answer=False)])
     ui, agent, manager = setup(model)
     received = []
 
@@ -111,8 +111,9 @@ async def test_ambiguous_pending_preserves_attribution_and_command_priority():
         await manager.close()
 
 
-def test_lookup_never_encodes_send_or_reminder_intent():
-    raw = decision("lookup", answer=False)
+@pytest.mark.parametrize("followup", ["lookup", "action"])
+def test_lookup_never_encodes_send_or_reminder_intent(followup):
+    raw = decision(followup, answer=False)
     for field, value in (("weixin_message", "hello"), ("schedule_reminder", True)):
         with pytest.raises(ValueError):
             UnassignedRoutingCandidate.model_validate({**raw, field: value})

@@ -246,7 +246,7 @@ async def test_pending_approval_and_closed_tasks_are_not_historical_candidates(t
         await manager.close()
         store.close()
 
-@pytest.mark.parametrize("implicit", (False, True))
+@pytest.mark.parametrize("implicit", (False, True, "result"))
 async def test_recovered_action_still_pauses_for_fresh_approval(tmp_path, monkeypatch, implicit):
     from dynamic_graph import (
         DynamicGraphEngine,
@@ -277,8 +277,18 @@ async def test_recovered_action_still_pauses_for_fresh_approval(tmp_path, monkey
         called.append(data)
         return {"answer": "不得在批准前调用"}
 
+    if implicit == "result":
+        monkeypatch.setenv("KAREN_OWNERSHIP_DECISION", "on")
+        ownership_decision = {**ownership(1, (1,), direct=False), "history_basis": "result",
+                              "history_connections": [{
+                                  "answer_index": 1,
+                                  "input_quote": "PassageIndex 设计说明",
+                                  "prior_quote": "已交付 PassageIndex 的设计说明 alpha.md。",
+                              }]}
+    else:
+        ownership_decision = ownership(1, (1,), direct=False) if implicit else route(direct=False)
     model = ClarityAwareModel([
-        ownership(1, (1,), direct=False) if implicit else route(direct=False),
+        ownership_decision,
         {"decision": {"outcome": "ready", "goal": {
             "objective": "修改 alpha.md", "inputs": {"name": "alpha.md"},
             "success_criteria": ["修改标题"], "input_schema": input_schema, "output_schema": output_schema,

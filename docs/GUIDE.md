@@ -332,6 +332,7 @@ The CLI registers and authorizes the capabilities currently available to it. Wit
 | `file.read_text` / `file.write_text` | Reads up to 24,000 bytes or writes up to 1 MiB of UTF-8 text under `/tmp`; overwriting must be explicitly requested |
 | `file.read_text_range` | Reads a UTF-8 segment of up to 24,000 bytes under `/tmp`, with a continuation offset |
 | `browser.open_local_page` | Requests that the default browser open an existing HTML file under `/tmp`; a successful launch request does not establish successful rendering |
+| `browser.open_urls` | Opens up to 16 selected HTTP(S) URLs in the local default browser after one bound approval; reports launch receipts, not page load or rendering |
 
 Custom integrations can pass an `ExecutionPolicy` to restrict the capability allowlist. The model cannot expand its own permissions. Pausing execution to wait for user confirmation is not currently supported.
 

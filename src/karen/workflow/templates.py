@@ -357,6 +357,7 @@ def instantiate(definition, request, parameters, *, fixed_daily=False):
             "timezone": request.timezone,
             "reference_time_utc": request.received_at.astimezone(UTC).isoformat(),
             "workflow": {"id": definition.workflow_id, "version": definition.version},
+            **({"delivery_scope": "lookup"} if definition.goal_template.context.get("delivery_scope") == "lookup" else {}),
         },
     )
     return goal, graph, parameters, []

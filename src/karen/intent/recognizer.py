@@ -84,6 +84,10 @@ class EvidenceUse(IntentContract):
 
 
 class GoalDraft(IntentContract):
+    delivery_scope: Literal["standard", "lookup"] = Field(
+        default="standard",
+        description=prompt_text.DELIVERY_SCOPE_DESCRIPTION,
+    )
     evidence_coverage: list[EvidenceUse] = Field(default_factory=list)
     supporting_facts: list[Text] = Field(
         default_factory=list,
@@ -190,7 +194,7 @@ class FocusedRoutingCandidate(InputRouting):
 
 
 class UnassignedRoutingCandidate(InputRouting):
-    recent_followup: Literal["none", "answer", "lookup"] = "none"
+    recent_followup: Literal["none", "answer", "lookup", "action"] = "none"
 
     @model_validator(mode="after")
     def check_followup(self):
@@ -200,11 +204,11 @@ class UnassignedRoutingCandidate(InputRouting):
             raise ValueError("A conversation follow-up cannot target a waiting task")
         if self.recent_followup == "answer" and not self.conversation_answer:
             raise ValueError("A chat follow-up needs a direct answer")
-        if self.recent_followup == "lookup" and (
+        if self.recent_followup in ("lookup", "action") and (
             self.handling != "assess" or self.input_types != ["task_request"]
             or self.schedule_reminder or self.weixin_message is not None
         ):
-            raise ValueError("A conversation lookup must only request external information")
+            raise ValueError("A conversation lookup or action must use ordinary task assessment")
         return self
 
 
@@ -212,7 +216,7 @@ class HistoricalRoutingCandidate(UnassignedRoutingCandidate):
     history_owner: int | None = Field(ge=1, le=MAX_HISTORY_ALTERNATIVES)
     history_ambiguous: bool
     history_answer_indices: list[int] = Field(max_length=3)
-    history_basis: Literal["direct", "scope"] | None = Field(
+    history_basis: Literal["direct", "scope", "result"] | None = Field(
         default=None, description="Why the selected historical task applies; null when none is selected.",
     )
     history_rejected_choice: int | None = Field(default=None, ge=1, le=MAX_HISTORY_ALTERNATIVES)
@@ -238,10 +242,17 @@ class OwnershipConnection(IntentContract):
     prior_quote: str = Field(min_length=2, max_length=240)
 
 
+class WaitingConnection(IntentContract):
+    choice: int = Field(ge=1)
+    question_quote: str = Field(min_length=1, max_length=256)
+    input_quote: str = Field(min_length=1, max_length=120)
+
+
 class GroundedOwnershipCandidate(HistoricalRoutingCandidate):
     history_owner: int | None = Field(ge=1, le=MAX_GROUNDED_CHOICES)
     history_rejected_choice: int | None = Field(default=None, ge=1, le=MAX_GROUNDED_CHOICES)
     history_connections: list[OwnershipConnection] = Field(max_length=3)
+    waiting_connection: WaitingConnection | None = None
 
 
 class RewriteRoutingCandidate(InputRouting):
@@ -877,6 +888,47 @@ class IntentRecognizer:
         for field in ("history_rejected_choice", "history_rejection"):
             schema["properties"][field].pop("default", None)
             schema["required"].append(field)
+        # Pending-clarification competition requires an actual evidence link,
+        # but only carries the extra field when there are pending candidates.
+        shown_waiting = (
+            [{**task, "choice": i} for i, task in enumerate(waiting_tasks, start=1)]
+            if grounded and waiting_tasks else waiting_tasks
+        )
+        if grounded:
+            if shown_waiting:
+                schema["properties"]["waiting_connection"].pop("default", None)
+                schema["required"].append("waiting_connection")
+            else:
+                schema["properties"].pop("waiting_connection", None)
+                schema.get("$defs", {}).pop("WaitingConnection", None)
+
+        def verify_waiting(result):
+            connection = result.waiting_connection
+            if connection is not None:
+                if (not 1 <= connection.choice <= len(shown_waiting)
+                        or connection.input_quote not in user_input
+                        or connection.question_quote not in shown_waiting[connection.choice - 1]["questions"]
+                        or not connection.input_quote.strip()
+                        or result.task_relation != "continue"):
+                    raise ValueError("UNVERIFIED_WAITING_CONNECTION")
+                if result.history_owner is None and not result.history_ambiguous and (
+                    result.handling != "assess" or "task_control" not in result.input_types
+                ):
+                    raise ValueError("WAITING_CONNECTION_REQUIRES_TASK_CONTROL")
+                if (focused_choice is not None and result.history_owner is None
+                        and not result.history_ambiguous
+                        and (result.history_rejected_choice != focused_choice
+                             or result.history_rejection not in ("different_object", "different_scope"))):
+                    # A background question must not override the active
+                    # completed exchange without an explicit comparison.
+                    raise ValueError("WAITING_CHOICE_REQUIRES_FOCUSED_RESULT_COMPARISON")
+            elif (shown_waiting and result.task_relation == "continue"
+                  and result.history_owner is None and not result.history_ambiguous):
+                raise ValueError("WAITING_CONNECTION_REQUIRED_COMPARE_VISIBLE_RESULTS")
+            if shown_waiting and result.history_ambiguous and len(candidates) < 2 and connection is None:
+                raise ValueError("WAITING_AMBIGUITY_REQUIRES_CONCRETE_CONNECTION")
+            return result
+
         with self.observer.span("intent.history_owner"):
             request = ModelRequest(
                 role="intent_router",
@@ -887,6 +939,8 @@ class IntentRecognizer:
                 ),
                 task_instruction=prompt_text.HISTORICAL_TASK_OWNERSHIP_INSTRUCTION + (
                     prompt_text.GROUNDED_OWNERSHIP_INSTRUCTION if grounded else ""
+                ) + (
+                    prompt_text.GROUNDED_WAITING_COMPETITION_INSTRUCTION if grounded and shown_waiting else ""
                 ),
                 input_data={
                     "text": user_input,
@@ -898,11 +952,11 @@ class IntentRecognizer:
                         {"role": m.role, "content": decision_excerpt(m.content, 640)}
                         for m in recent_conversation[-2:]
                     ],
-                    "waiting_tasks": waiting_tasks,
+                    "waiting_tasks": shown_waiting,
                 },
                 output_schema=schema,
             )
-            return await self._validated(request, contract)
+            return await self._validated(request, contract, validate=verify_waiting if grounded else None)
 
     async def classify_ownerless(self, session, user_input, **options):
         return await self.classify(session, user_input, ownerless=True, **options)
@@ -1698,6 +1752,8 @@ class IntentRecognizer:
         clarity = state.get("clarity")
         if clarity and clarity.external_information_needed:
             context["information_to_verify"] = clarity.external_information_needed
+        if draft.delivery_scope == "lookup":
+            context["delivery_scope"] = "lookup"
         goal = GoalSpec(
             request_id=session.request_id,
             objective=draft.objective,

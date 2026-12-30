@@ -8,6 +8,7 @@ import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
+from ..context.passages import narrative
 from ..intent import IntentSession
 from ..message import messages
 from ..model.response import FILE_WRITE_CAPABILITIES, committed_file_operations
@@ -15,6 +16,12 @@ from ..tools.pdf_download import CAPABILITY as PDF_DOWNLOAD_CAPABILITY
 
 MAX_FILE_BYTES = 1_048_576
 MAX_DELIVERY_FILES = 32
+
+
+def _history_prose(value):
+    # SQLite's json_extract can expose numbers/booleans for old malformed
+    # message payloads. Only actual text can participate in retrieval.
+    return narrative(value) if isinstance(value, str) else ""
 
 
 class TaskStorageError(ValueError):
@@ -151,7 +158,14 @@ class TaskStore:
     def _content_history_candidates(self, project, channel, after, owner_prefix, lanes):
         """Rank scoped content before cutting the shortlist; age only breaks ties."""
         # Distinct pools stop many weak lexical hits from crowding short names
-        # out before Python verifies the exact original exchanges.
+        # out before Python verifies the exact original exchanges. Session routing
+        # metadata is not evidence; rank only titles and original exchanges.
+        # Apply the same conservative narrative projection used by the Python
+        # evidence lanes *before* SQLite's shortlist limit.  Otherwise a file
+        # manifest can take a slot even though the later ranker discards it.
+        # Register on the connection here so in-memory and restored stores
+        # share the exact same implementation (no persisted index migration).
+        self.db.create_function("karen_history_prose", 1, _history_prose, deterministic=True)
         lexical, short = (tuple(dict.fromkeys(lane))[:32] for lane in lanes)
         tables, args, rankings = [], [], []
         for name, terms in (("lexical", lexical), ("short", short)):
@@ -181,9 +195,23 @@ class TaskStore:
             SELECT t.task_id, t.title, latest.turn_no, latest.state, success.received_at AS evidence_at,
                    success.text AS evidence_question,
                    json_extract(success.deliverables_json, '$[0].text') AS evidence_answer,
-                   lower(CASE WHEN latest.state='completed' THEN t.title || ' ' || t.session ELSE (
+                   lower(CASE WHEN latest.state='completed' THEN t.title || ' ' || coalesce((
+                       SELECT group_concat(CASE WHEN role='assistant'
+                                THEN karen_history_prose(coalesce(content, ''))
+                                ELSE content END, char(10))
+                       FROM (
+                           SELECT CASE WHEN json_type(value, '$.content')='text'
+                                       THEN json_extract(value, '$.content') ELSE '' END AS content,
+                                  json_extract(value, '$.role') AS role,
+                                  lag(json_extract(value, '$.role')) OVER (ORDER BY key) AS previous_role,
+                                  lead(json_extract(value, '$.role')) OVER (ORDER BY key) AS next_role
+                           FROM json_each(t.session, '$.messages')
+                       ) WHERE (role='user' AND next_role='assistant')
+                            OR (role='assistant' AND previous_role='user')
+                   ), '') ELSE (
                        SELECT group_concat(h.text || ' ' ||
-                           coalesce(json_extract(h.deliverables_json, '$[0].text'), ''), ' ')
+                           karen_history_prose(CASE WHEN json_type(h.deliverables_json, '$[0].text')='text'
+                               THEN json_extract(h.deliverables_json, '$[0].text') ELSE '' END), ' ')
                        FROM task_turns h WHERE h.task_id=t.task_id AND h.state='completed'
                    ) END) AS content
             FROM tasks t JOIN task_turns latest ON latest.turn_id = (

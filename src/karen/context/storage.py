@@ -386,6 +386,49 @@ class Storage:
                 )
             ]
 
+    def discussion_pairs(self, *, request_id, cited_ids, excluded_ids=(),
+                         time_range=None, captured_before, known_at=None, limit=7):
+        """Select adjacent original message pairs before applying the read cap.
+
+        Internal goal/result events do not consume a pair slot. Apply the
+        boundaries to both members *after* identifying adjacency, so excluded
+        or out-of-range messages cannot manufacture a different pair.
+        """
+        clauses = [
+            "event_type='assistant_message'", "previous_type='user_message'",
+            "occurred<?", "previous_occurred<?",
+            "event_id NOT IN (SELECT value FROM json_each(?))",
+            "previous_id NOT IN (SELECT value FROM json_each(?))",
+        ]
+        excluded = encode(list(excluded_ids))
+        params = [request_id, captured_before.timestamp(), captured_before.timestamp(),
+                  excluded, excluded]
+        if time_range:
+            clauses.extend(["occurred>=?", "occurred<?", "previous_occurred>=?", "previous_occurred<?"])
+            params.extend([time_range.start.timestamp(), time_range.end.timestamp()] * 2)
+        if known_at is not None:
+            clauses.extend(["occurred<=?", "previous_occurred<=?"])
+            params.extend([known_at.timestamp()] * 2)
+        cited = encode(list(cited_ids))
+        params.extend([cited, cited, limit])
+        with self.connection() as conn:
+            return [dict(row) for row in conn.execute("""
+                WITH messages AS (
+                    SELECT event_id, event_type, occurred, sequence,
+                           lag(event_id) OVER dialogue AS previous_id,
+                           lag(event_type) OVER dialogue AS previous_type,
+                           lag(occurred) OVER dialogue AS previous_occurred
+                    FROM events
+                    WHERE request_id=? AND event_type IN ('user_message', 'assistant_message')
+                    WINDOW dialogue AS (PARTITION BY conversation_id ORDER BY sequence)
+                )
+                SELECT previous_id AS user_event_id, event_id AS reply_event_id
+                FROM messages WHERE """ + " AND ".join(clauses) + """
+                ORDER BY (event_id IN (SELECT value FROM json_each(?))
+                      OR previous_id IN (SELECT value FROM json_each(?))) DESC,
+                    sequence DESC LIMIT ?
+            """, params)]
+
     def load_event(self, event_id: str, *, max_bytes=None) -> ContextEvent:
         with self.connection() as conn:
             row = conn.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()

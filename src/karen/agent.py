@@ -168,7 +168,7 @@ class Karen:
             return None
 
     async def answer_conversation(self, session, text, *, routing, received_at):
-        if not routing.conversation_answer or session.questions or session.bound_workflow_id:
+        if not (routing.conversation_answer or routing.discussion_review) or session.questions or session.bound_workflow_id:
             raise ValueError("NOT_A_CONVERSATION_QUESTION")
         return await self.advance(session, text, routing=routing, received_at=received_at)
 
@@ -493,7 +493,18 @@ class Karen:
                     current_task_messages=[m.model_dump(mode="json") for m in session.messages],
                     project_id=session.user_context.get("project_id"),
                     bound_delivery=bound_delivery,
+                    discussion_review=session.routing.discussion_review,
                 )
+            )
+        if session.routing.discussion_review:
+            # Reuse normal memory access, but never make a goal or dispatch a tool.
+            session = await self.intent.advance(
+                session, user_input, routing=session.routing,
+                memory_context=recalled.context() if recalled is not None else None,
+            )
+            self._capture(session, "assistant_message", {"content": session.reply}, warnings)
+            return TaskTurn(
+                session, memory_result=recalled, memory_warnings=tuple(warnings), trace_id=trace_id,
             )
         unresolved_task_reference = False
         if assess or resolve_explicit:
@@ -531,7 +542,7 @@ class Karen:
                             "content": message["content"],
                             "truncated": False,
                         })
-                bounded = fit_history_messages(messages, 48 * 1024)
+                bounded = fit_history_messages(messages, 48 * 1024, query=user_input)
                 history = History(
                     status="selected",
                     reason="execution_record_" + archived["match_reason"],

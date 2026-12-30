@@ -133,3 +133,10 @@ def project_task_ownership(messages, text: str, limit: int = MATCHING_EXCERPT_BY
     if latest >= 1 and (messages[latest - 1].role, messages[latest].role) == ("user", "assistant"):
         candidate_indices.append(latest)
     return OwnershipEvidence(payload, candidate_indices, focused)
+
+
+def waiting_quote_matches(quote, questions):
+    """Validate one visible question or exact newline-joined same-task questions."""
+    return quote in questions or (
+        len(questions) > 1 and quote == "\n".join(questions)
+    )

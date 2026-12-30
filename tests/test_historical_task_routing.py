@@ -874,3 +874,70 @@ async def test_no_candidates_uses_ownerless_rules_when_waiting(tmp_path):
     finally:
         await manager.close()
         store.close()
+
+
+@pytest.mark.parametrize("with_match", [True, False])
+@pytest.mark.parametrize("waiting", [True, False])
+async def test_discussion_recap_reads_memory_and_recent_chat_without_choosing_task(tmp_path, with_match, waiting):
+    from contextlib import asynccontextmanager
+    from karen.context.contracts import History, RecallResult
+    from karen.intent.recognizer import ClarificationItem
+
+    store = TaskStore(tmp_path)
+    if with_match:
+        seed(store, "cafe0011", "常见存储系统的缓存配置", "我们讨论过如何给 Ceph 配置缓存。")
+    seed(store, "cafe0022", "新石器时代遗址", "我们讨论过遗址和出土陶器。")
+    if waiting:
+        session = IntentSession(
+            clarification_items=(ClarificationItem(question_id="q1", text="预算是多少？", asked_after=1),),
+            messages=(Message(role="user", content="安排预算"), Message(role="assistant", content="预算是多少？")),
+        )
+        store.enqueue("cafe0033", "安排预算", session, "wait-review", "安排预算", datetime.now(UTC), 1)
+        store.start("wait-review")
+        store.settle("cafe0033", "wait-review", session, "waiting")
+    decision = dict(input_types=["question"], handling="assess", task_relation="new",
+                    conversation_answer=False, discussion_review=True, reason="跨轮回顾")
+    if with_match:
+        decision.update(history_owner=None, history_ambiguous=False, history_answer_indices=[])
+    model = FakeModelClient([decision, reply("讨论过缓存配置、故障恢复和存储扩容。")])
+    recall_queries = []
+    captured = []
+    @asynccontextmanager
+    async def foreground():
+        yield
+    async def recall(query):
+        recall_queries.append(query)
+        return RecallResult(status="ok", history=History(status="selected", messages=[
+            {"role": "user", "content": "Ceph 存储怎么扩容？"},
+            {"role": "assistant", "content": "调整 OSD 的容量。"},
+        ]))
+    memory = SimpleNamespace(recall=recall, foreground=foreground, finish_request=lambda *_: None,
+                             submit=lambda event, **kw: captured.append(event))
+    agent = Karen(intent=IntentRecognizer(model), engine=SimpleNamespace(), memory=memory)
+    manager = TaskManager(agent, store=store)
+    ui = TaskInteraction(manager, IntentSession())
+    ui.conversation = ui.conversation.model_copy(update={"messages": (
+        Message(role="user", content="Ceph 故障后如何恢复？"),
+        Message(role="assistant", content="我们对比了副本与纠删码恢复。"),
+        Message(role="user", content="它对带宽有什么要求？"),
+        Message(role="assistant", content="恢复流量和正常流量要区分。"),
+    )})
+    try:
+        size = len(manager.tasks)
+        answer = await ui.accept_input("我们讨论过关于Ceph的哪些方面的问题？")
+        assert answer == "讨论过缓存配置、故障恢复和存储扩容。"
+        assert ui.pending is None and ui.submitted_task_id is None and len(manager.tasks) == size
+        assert [r.role for r in model.requests] == ["intent_router", "intent_response"]
+        assert len(recall_queries) == 1 and "纠删码" in str(recall_queries[0].current_task_messages)
+        response_input = model.requests[-1].input_data
+        assert "存储怎么扩容" in str(response_input)
+        assert "纠删码" in str(response_input)
+        assert "新石器" not in str(model.requests[0].input_data)
+        if with_match:
+            assert [e["task_id"] for e in response_input["discussion_sources"]] == ["cafe0011"]
+        else:
+            assert "discussion_sources" not in response_input
+        assert [e.event_type for e in captured] == ["user_message", "assistant_message"]
+    finally:
+        await manager.close()
+        store.close()

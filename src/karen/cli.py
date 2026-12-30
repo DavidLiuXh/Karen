@@ -69,6 +69,7 @@ from .tools.deepseek_web import (
     deepseek_search_followup_tool,
     deepseek_web_tools,
 )
+from .tools.browser import browser_open_urls_tool
 from .tools.file_verify import file_verify_html_tool
 from .tools.trending import github_trending_renderer
 from .tools.file_range import READ_RANGE_BYTES, file_read_text_range_tool
@@ -343,6 +344,7 @@ async def register_execution_tools(engine, resources, resources_guard):
         register(resources_guard.file_tool(
             definition, write=tool_factory in {file_write_text_tool, file_edit_text_tool, file_create_directory_tool},
         ))
+    engine.register_tool(resources_guard.independent_effect(browser_open_urls_tool()))
     engine.register_tool(resources_guard.independent_read(github_trending_renderer()))
     for prefer_repository_json in (False, True):
         engine.register_tool(resources_guard.independent_read(
@@ -432,8 +434,13 @@ async def converse(
             max_output_tokens=output_limit,
             sensitive_values=observer.sensitive_values,
         )
+        background_model = deepseek_client(thinking=False)
+        memory_model = ObservedModel(background_model, observer)
         models = ModelBindings(
-            planner=KarenPlannerModel(ObservedModel(planner, observer)),
+            planner=KarenPlannerModel(
+                ObservedModel(planner, observer),
+                lookup_model=memory_model,
+            ),
             worker=KarenWorkerModel(
                 model, pack_final_evidence=(
                     os.environ.get("KAREN_FINAL_EVIDENCE_HANDOFF", "on").strip().lower() == "on"
@@ -453,8 +460,6 @@ async def converse(
             await register_execution_tools(weixin_engine, resources, resources_guard)
         if not os.environ.get("TAVILY_API_KEY", "").strip():
             print(messages.TAVILY_UNAVAILABLE)
-        background_model = deepseek_client(thinking=False)
-        memory_model = ObservedModel(background_model, observer)
         # Only memory reranking changes model mode. All evidence checks and fallback remain.
         use_rerank_thinking = (rerank_thinking or os.environ.get("KAREN_MEMORY_RERANK_THINKING")) == "on"
         rerank_model = model if use_rerank_thinking else memory_model

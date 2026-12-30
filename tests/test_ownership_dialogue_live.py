@@ -112,3 +112,57 @@ async def test_dialogue_task_ownership(case, tmp_path):
     finally:
         await manager.close()
         store.close()
+
+
+@pytest.mark.skipif(os.getenv("KAREN_OWNERSHIP_LIVE") != "1", reason="opt-in configured live model")
+@pytest.mark.parametrize("question,ambiguous", [
+    ("帮我打开第二份报告", False),
+    ("帮我打开其中一份报告", True),
+])
+async def test_result_action_clarity_stays_in_owner(question, ambiguous, tmp_path):
+    """Real ownership and clarity/goal, no external tool or filesystem delivery."""
+    from karen.model.models import deepseek_client
+
+    class RealIntent(MixedModel):
+        async def generate(self, request):
+            if request.role in {"intent_clarity", "intent_clarity_review", "intent", "intent_goal_review"}:
+                self.requests.append(request)
+                return await self.backend.generate(request)
+            return await super().generate(request)
+
+    store = TaskStore(tmp_path)
+    task_id = "feed0011"
+    original = "第一份报告是 /tmp/streaming.html，第二份报告是 /tmp/batching.html。"
+    seed(store, task_id, "整理流式和批量测试报告", original)
+    seed(store, "feed0012", "打开别的本地报告", "已发出 /tmp/other.html 的打开请求。")
+    model = RealIntent(deepseek_client())
+    agent = Karen(intent=IntentRecognizer(model), engine=SimpleNamespace(list_capabilities=lambda: []))
+    plans = []
+
+    async def plan(session, policy, cancellation_token, task_id, turn_id, trace_id, **options):
+        plans.append(session.goal.model_dump(mode="json"))
+        return RunResult(run_id=turn_id, execution_status="COMPLETED", output_complete=True,
+                         outputs={"answer": "synthetic completion; not actually opened"}), ()
+
+    agent._run_goal = plan
+    manager = TaskManager(agent, store=store)
+    ui = TaskInteraction(manager, IntentSession())
+    ui.focus = task_id
+    try:
+        await ui.accept_input(question, source=TODO_USER_INPUT)
+        await manager.drain()
+        assert ui.submitted_task_id == task_id
+        assert len(manager.tasks) == 2
+        assert sum(r.role == "intent_router" for r in model.requests) == 1
+        clarity = next(r for r in model.requests if r.role == "intent_clarity")
+        assert original in str(clarity.input_data)
+        state = manager.tasks[task_id].state
+        print(json.dumps({"question": question, "state": state, "plans": len(plans)}, ensure_ascii=False))
+        if ambiguous:
+            assert state == "waiting" and not plans
+        else:
+            assert state == "completed" and len(plans) == 1
+            assert "/tmp/batching.html" in str(plans[0]["inputs"]) + plans[0]["objective"]
+    finally:
+        await manager.close()
+        store.close()

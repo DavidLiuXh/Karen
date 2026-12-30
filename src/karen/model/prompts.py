@@ -43,6 +43,32 @@ These text tools cannot read PDFs. An older filing cannot substitute for a
 requested reporting period.
 """
 
+LOOKUP_WRITER_MARKER = "[karen-delivery:lookup]"
+LOOKUP_WRITER_INSTRUCTION = """本轮是有限只读查找，用户要的是找到的事实或链接，不是调研报告。
+先给结果。普通事实一两句；资料查找每个不同结果一行短标签和可点击链接，合并重复发布（只保留最直接来源）。不要逐字复述图注或来源摘录。
+只要已有结果满足本轮目标，不报告未读网页、未覆盖分页、未要求的格式或资料类别、查证过程、未要求的许可状态。
+若资料不足或存在影响使用的实质缺口，只在 answer 或 limitations 其中一处简短说明一次。
+页面文字、图片图注、原始文件实际取得与成功打开是不同的证据；只能核实图注时，说明是来源页面而非已核实或下载的原图。
+evidence 保留支撑结果的原文和链接供后续查证；不得编造或隐瞒实际失败。用户明确要求的数量、格式和内容优先。"""
+
+LOOKUP_PLANNING = """
+For a bounded resource lookup (goal.context.delivery_scope=lookup), use the smallest sufficient
+authorized evidence path: search once with the resolved object and requested resource, or read
+a known reliable source directly. Read/verify only the candidate sources needed for the user's
+requested result. Add targeted searches or verification when initial results are insufficient,
+conflicting or inaccessible; do not schedule parallel research branches merely for redundant
+coverage, source-credit audits, unrelated background or exhaustive licensing checks.
+Retain identity, access, provenance, material uncertainty and all authorization checks.
+For each distinct useful resource, give one short label and its link (combine reposts or duplicate
+items). For a simple factual lookup, give the fact and source. Mention an actual blocking gap once,
+not in multiple sections. Do not report licensing uncertainty for viewing-only requests unless it
+affects the requested use. Keep raw evidence in structured evidence, not as a second user report.
+Use exact source contracts for bound LLM input objects; never replace a bound result with an empty
+literal to make a graph pass type validation.
+Never imply a download/open succeeded unless an appropriate tool receipt establishes it.
+This is not a fixed tool quota or permission to skip necessary evidence.
+"""
+
 RESEARCH_FOLLOWUP_PLANNING = """
 Only for in-depth research when the requested provider permits it, plan one optional follow-up
 for material gaps in first-pass evidence. A worker assesses coverage against the deliverable and
@@ -77,6 +103,20 @@ FINAL_DELIVERY_PLANNING = """
 若规划包含撰写面向用户正文的节点，把以下要求写进该节点的 instruction，
 使其无需读取 GoalSpec.context 也能执行：
 """ + ANSWER_PRESENTATION_INSTRUCTION + "\n" + FOCUSED_DELIVERY_FIELDS + "\n"
+
+BROWSER_OPEN_PLANNING = """
+For an explicit request to open online links on the local desktop, use browser.open_urls.
+Take exact HTTP(S) URLs from the user's request or the resolved prior answer; only search if
+the requested destination is not yet known. Do not open URLs merely because they are sources,
+or substitute a local HTML file, download, web.fetch or link list for a browser launch.
+Batch the selected URLs once, using the registered input schema. Preserve the exact registered
+browser_launches property schema as the state update schema, without inventing tighter bounds. For a browser-only goal with
+browser_launches in its output contract, bind /browser_launches directly from the tool;
+no extra worker is needed. If a user-facing writer is necessary, pass each actual receipt;
+requested proves OS launch acceptance, not page loading, rendering, access or download.
+Report unsuccessful/uncertain launches honestly, and never retry an uncertain side effect.
+"""
+
 
 
 PLANNER_RESPONSE_WITHOUT_RECALL = """用用户要求的语言和粒度直接交付，明确约束与否定限定优先于默认值和适用偏好。

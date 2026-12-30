@@ -237,5 +237,158 @@
         "a": "这是一项新话题。"
       }
     ]
+  },
+  {
+    "id": "result-action-links-not-old-operation",
+    "seed": [
+      [
+        "A",
+        "找岑青研究者的公开照片",
+        "这里有两张照片的报道：研究团队介绍 https://example.org/team/chen ，访谈 https://example.org/interview/chen 。"
+      ],
+      [
+        "B",
+        "用浏览器打开昨日排行榜",
+        "昨日榜单在 /tmp/rankings.html，已发出打开请求。"
+      ]
+    ],
+    "focus": "A",
+    "turns": [
+      {
+        "q": "帮我用浏览器打开",
+        "to": "A",
+        "plan": true,
+        "a": "已提交这两篇报道的打开请求。"
+      },
+      {
+        "q": "把第一篇报道保存成文件",
+        "to": "A",
+        "plan": true,
+        "a": "研究团队介绍保存在 /tmp/team.md。"
+      },
+      {
+        "q": "再介绍一下这种照片的获取方式？",
+        "to": "A",
+        "a": "可以找机构官网和媒体采访。"
+      },
+      {
+        "q": "帮我打开天气预报",
+        "to": "new",
+        "a": "新的查询。"
+      }
+    ]
+  },
+  {
+    "id": "result-action-document-data",
+    "seed": [
+      [
+        "A",
+        "整理青岚实验室的两份公开论文",
+        "论文《青岚水温重建》见 https://example.org/blue.pdf；论文《青岚水温校正》见 https://example.org/calibration.pdf。"
+      ],
+      [
+        "B",
+        "下载开源字体",
+        "已把字体下载到 /tmp/font.zip。"
+      ]
+    ],
+    "focus": "A",
+    "turns": [
+      {
+        "q": "能下载下来吗？",
+        "to": "A",
+        "plan": true,
+        "a": "两份论文分别存到 /tmp/blue.pdf 和 /tmp/calibration.pdf。"
+      },
+      {
+        "q": "把它们的路径列出来",
+        "to": "A",
+        "a": "路径 /tmp/blue.pdf、/tmp/calibration.pdf。"
+      },
+      {
+        "q": "将两个路径写入一个 Markdown 文件",
+        "to": "A",
+        "plan": true,
+        "a": "路径列表已写入 /tmp/papers.md。"
+      },
+      {
+        "q": "请下载之前的开源字体",
+        "to": "B",
+        "plan": true
+      }
+    ]
+  },
+  {
+    "id": "result-action-explicit-older-owner",
+    "seed": [
+      [
+        "A",
+        "生成 Aurora 测试输出",
+        "已生成 /tmp/aurora-results.csv，其中包含三次延迟测量。"
+      ],
+      [
+        "B",
+        "Beacon 基准测试报告",
+        "报告为 /tmp/beacon.pdf。"
+      ]
+    ],
+    "focus": "B",
+    "turns": [
+      {
+        "q": "把 Aurora 测试结果转成图表",
+        "to": "A",
+        "plan": true,
+        "a": "输出包含三次延迟的折线图。"
+      },
+      {
+        "q": "把 Beacon 基准报告另存一份",
+        "to": "B",
+        "plan": true,
+        "a": "报告副本已生成。"
+      }
+    ]
+  },
+  {
+    "id": "result-action-two-items-one-task",
+    "seed": [
+      [
+        "A",
+        "列出两个河流项目的公开网页",
+        "项目甲 https://example.org/river-a；项目乙 https://example.org/river-b。"
+      ]
+    ],
+    "focus": "A",
+    "turns": [
+      {
+        "q": "把其中一个网页打开",
+        "to": "A",
+        "plan": true,
+        "a": "请明确要打开项目甲还是项目乙。"
+      }
+    ]
+  },
+  {
+    "id": "result-action-restart-named-artifact",
+    "seed": [
+      [
+        "A",
+        "整理 Raven 仿真参数",
+        "参数表文件是 /tmp/raven-parameters.csv。"
+      ],
+      [
+        "B",
+        "整理 Raven 品牌新闻",
+        "相关报道 https://example.org/raven-news。"
+      ]
+    ],
+    "turns": [
+      {
+        "restart": true,
+        "q": "将 Raven 仿真参数表转换成 JSON",
+        "to": "A",
+        "plan": true,
+        "a": "新文件 /tmp/raven-parameters.json。"
+      }
+    ]
   }
 ]

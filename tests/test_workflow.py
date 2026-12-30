@@ -166,7 +166,7 @@ class WorkflowModel:
         raise AssertionError(request.role)
 
 
-async def source_run(tmp_path, *, side_effect=False):
+async def source_run(tmp_path, *, side_effect=False, lookup=False):
     calls = []
 
     async def fetch(data, context):
@@ -188,6 +188,7 @@ async def source_run(tmp_path, *, side_effect=False):
         inputs={"date": DAY},
         success_criteria=[{"id": "date", "description": "Return requested date"}],
         output_schema=ANSWER,
+        context={"delivery_scope": "lookup"} if lookup else {},
     )
     result = await engine.run_graph(
         goal=goal, graph_spec=graph(), policy=all_capabilities_policy(engine)
@@ -209,8 +210,8 @@ def request(engine, *, pending=None, text="Fetch daily value"):
     )
 
 
-async def discover(tmp_path, *, model=None, observer=None, side_effect=False):
-    engine, goal, result, calls, executor = await source_run(tmp_path, side_effect=side_effect)
+async def discover(tmp_path, *, model=None, observer=None, side_effect=False, lookup=False):
+    engine, goal, result, calls, executor = await source_run(tmp_path, side_effect=side_effect, lookup=lookup)
     model = model or WorkflowModel()
     workflows = ReusableWorkflows(
         root_dir=tmp_path / "workflows",
@@ -1181,3 +1182,14 @@ def test_browser_launch_acceptance_requires_the_exact_criterion_and_committed_ch
         ]
     else:
         assert verdict is None
+
+
+async def test_lookup_workflow_preserves_only_delivery_scope_on_reuse(tmp_path):
+    workflows, engine, _, _, _ = await discover(tmp_path, lookup=True)
+    try:
+        resolved = await workflows.resolve(request(engine))
+        assert resolved.status == "matched"
+        assert resolved.goal.context["delivery_scope"] == "lookup"
+        assert "memory" not in resolved.goal.context
+    finally:
+        await workflows.close()

@@ -119,6 +119,11 @@ TASK_CANCELLED = "任务已取消。"
 
 TASK_INCOMPLETE = "执行已结束，但结果不完整。"
 
+BROWSER_LAUNCH_FAILED = "打开请求失败：{url}"
+BROWSER_LAUNCH_UNCONFIRMED = "打开请求结果不确定：{url}"
+BROWSER_LAUNCH_NOT_REQUESTED = "尚未发出打开请求：{url}"
+BROWSER_LAUNCH_LIMITATION = "打开请求成功不代表网页已加载或显示。"
+BROWSER_LAUNCH_RECEIPT_UNVERIFIED = "部分或全部打开结果缺少可核对的实际工具回执，不能确认已发出请求。"
 PARTIAL_ANSWER = "已产生的部分回答："
 
 SOURCES_LABEL = "来源："

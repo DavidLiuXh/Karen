@@ -16,7 +16,7 @@ from langchain_deepseek import ChatDeepSeek
 from langchain_ollama import OllamaEmbeddings
 from pydantic import TypeAdapter
 
-from ..prompt.prompts import RESPONSE_INSTRUCTION, SOURCE_PRESENTATION_INSTRUCTION
+from ..prompt.prompts import DELIVERY_SCOPE_INSTRUCTION, RESPONSE_INSTRUCTION, SOURCE_PRESENTATION_INSTRUCTION
 from ..tools.output_contracts import prefer_count_contracts
 from .evidence_handoff import SOURCE_GUIDANCE, has_wire_reference, pack_evidence_handoff
 from .planner_schemas import (
@@ -28,12 +28,16 @@ from .planner_schemas import (
 from .prompts import (
     FINAL_DELIVERY_PLANNING,
     FOCUSED_DELIVERY_FIELDS,
+    BROWSER_OPEN_PLANNING,
     LOCAL_EDIT_PLANNING,
     PDF_DOWNLOAD_PLANNING,
     PLANNER_BINDING_REPAIR,
     PLANNER_BINDING_REPAIR_SYSTEM,
     PLANNER_RESPONSE_WITHOUT_RECALL,
     RESEARCH_FOLLOWUP_PLANNING,
+    LOOKUP_PLANNING,
+    LOOKUP_WRITER_INSTRUCTION,
+    LOOKUP_WRITER_MARKER,
     WEB_TOOL_SELECTION,
 )
 
@@ -152,7 +156,9 @@ class KarenWorkerModel:
         )
         guidance = f"{request.system_instruction}\n{WORKER_SCHEMA_RULE}"
         if final_delivery:
-            guidance += f"\n{SOURCE_PRESENTATION_INSTRUCTION}\n{FOCUSED_DELIVERY_FIELDS}"
+            guidance += f"\n{DELIVERY_SCOPE_INSTRUCTION}\n{SOURCE_PRESENTATION_INSTRUCTION}\n{FOCUSED_DELIVERY_FIELDS}"
+        if final_delivery and LOOKUP_WRITER_MARKER in request.task_instruction:
+            guidance += f"\n{LOOKUP_WRITER_INSTRUCTION}"
         request = replace(request, system_instruction=guidance)
         packed = None
         if (
@@ -185,8 +191,9 @@ class KarenWorkerModel:
 class KarenPlannerModel:
     """Project the planner request while retaining the full goal in run records."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, lookup_model=None):
         self.model = model
+        self.lookup_model = lookup_model
         provider = os.environ.get("KAREN_WEB_SEARCH_PROVIDER", "").strip().lower()
         preferred, alternate = (
             ("tavily.search", "deepseek.search") if provider == "tavily"
@@ -264,16 +271,20 @@ class KarenPlannerModel:
         }
         catalog = data.get("allowed_capabilities")
         tools = {entry.get("name") for entry in catalog or () if entry.get("kind") == "tool"}
-        followup = (
-            RESEARCH_FOLLOWUP_PLANNING
-            if catalog is None or {"deepseek.search_followup", "deepseek.fetch_search_results"} <= tools
-            else ""
-        )
+        if context.get("delivery_scope") == "lookup":
+            followup = LOOKUP_PLANNING
+        else:
+            followup = (
+                RESEARCH_FOLLOWUP_PLANNING
+                if catalog is None or {"deepseek.search_followup", "deepseek.fetch_search_results"} <= tools
+                else ""
+            )
         backend_request = replace(
             request,
             system_instruction=(request.system_instruction + self.web_tool_selection + followup + FINAL_DELIVERY_PLANNING
                                 + LOCAL_EDIT_PLANNING
-                                + (PDF_DOWNLOAD_PLANNING if "file.download_public_pdfs" in tools else "")),
+                                + (PDF_DOWNLOAD_PLANNING if "file.download_public_pdfs" in tools else "")
+                                + (BROWSER_OPEN_PLANNING if "browser.open_urls" in tools else "")),
             input_data=prefer_count_contracts(ordered_data, extra_tools={"web.read_page"}),
         )
         scope = _binding_repair_scope(data.get("repair"))
@@ -287,7 +298,12 @@ class KarenPlannerModel:
                         compact_planner_instruction(request.task_instruction) + SCHEMA_WIRE_INSTRUCTION
                     ),
                 )
-            response = await self.model.generate(backend_request)
+            backend = (
+                self.lookup_model if self.lookup_model is not None
+                and context.get("delivery_scope") == "lookup" and not data.get("repair")
+                else self.model
+            )
+            response = await backend.generate(backend_request)
         else:
             previous, index = scope
             graph = previous["graph"]
@@ -374,6 +390,15 @@ class KarenPlannerModel:
         repaired = {**graph, "nodes": nodes}
         if fields is not None:
             repaired["state_fields"] = fields
+            if isinstance(fields, dict):
+                _inherit_bound_llm_object_schemas(nodes, fields)
+        if context.get("delivery_scope") == "lookup":
+            _mark_lookup_answer_writer(repaired)
+        if _discarded_repair_input(data.get("repair"), repaired):
+            raise ModelCallError(
+                "MODEL_RESPONSE_INVALID", "Repair discarded a bound input by replacing it with an empty literal; preserve the source and correct its receiving schema.",
+                retryable=True, usage=response.usage, provider_request_id=response.provider_request_id,
+            )
         return replace(response, payload={**payload, "graph": repaired})
 
 
@@ -408,6 +433,103 @@ def _binding_repair_scope(repair):
         if index < len(nodes) and isinstance(nodes[index], dict):
             return previous, index
     return None
+
+
+def _mark_lookup_answer_writer(graph):
+    """Mark the actual answer producer, not intermediate extraction workers."""
+    outputs = graph.get("outputs")
+    answer = outputs.get("answer") if isinstance(outputs, dict) else None
+    if not isinstance(answer, dict) or answer.get("source") != "state":
+        return
+    for node in graph.get("nodes", []):
+        if not isinstance(node, dict) or node.get("kind") != "llm":
+            continue
+        instruction = node.get("instruction")
+        if not isinstance(instruction, str) or LOOKUP_WRITER_MARKER in instruction:
+            continue
+        writes = node.get("writes", [])
+        if isinstance(writes, list) and any(
+            isinstance(write, dict) and write.get("field") == answer.get("field")
+            for write in writes
+        ):
+            node["instruction"] = f"{instruction}\n{LOOKUP_WRITER_MARKER}\n{LOOKUP_WRITER_INSTRUCTION}"
+
+
+def _inherit_bound_llm_object_schemas(nodes, fields):
+    """Resolve an empty LLM input object placeholder from its explicit state binding.
+
+    Only a closed object with no declared properties/requirements is eligible.
+    Inherit the entire exact source contract, not an unconstrained object; do
+    not change state, bindings, tool contracts or any explicit nonempty schema.
+    The engine still verifies all references, topology and type contracts.
+    """
+    for index, node in enumerate(nodes):
+        if not isinstance(node, dict) or node.get("kind") != "llm":
+            continue
+        schema = node.get("input_schema")
+        if not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
+            continue
+        props = dict(schema["properties"])
+        bindings = node.get("input_bindings")
+        if not isinstance(bindings, dict):
+            continue
+        for name, binding in bindings.items():
+            target = props.get(name)
+            if (not isinstance(target, dict) or target.get("type") != "object"
+                    or target.get("additionalProperties") is not False
+                    or target.get("properties", {}) != {} or target.get("required", []) != []
+                    or target.keys() - {"type", "properties", "required", "additionalProperties"}
+                    or not isinstance(binding, dict) or binding.get("source") != "state"
+                    or not isinstance(binding.get("field"), str)):
+                continue
+            field = fields.get(binding.get("field"))
+            if not isinstance(field, dict) or not isinstance(binding.get("pointer"), str):
+                continue
+            try:
+                source = pointer_schema(field["value_schema"], binding["pointer"])
+            except (SchemaError, ValueError, KeyError, TypeError):
+                continue
+            if (isinstance(source, dict) and source.get("type") == "object"
+                    and source.get("additionalProperties") is False
+                    and isinstance(source.get("properties"), dict) and source["properties"]):
+                props[name] = source
+        if props != schema["properties"]:
+            nodes[index] = {**node, "input_schema": {**schema, "properties": props}}
+
+
+def _discarded_repair_input(repair, graph):
+    """A type repair must not silently satisfy a receiver using an empty placeholder."""
+    if not isinstance(repair, dict):
+        return False
+    previous = repair.get("previous_response")
+    if not isinstance(previous, dict) or not isinstance(previous.get("graph"), dict):
+        return False
+    old_nodes = previous["graph"].get("nodes", [])
+    errors = repair.get("validation_errors", [])
+    if not isinstance(old_nodes, list) or not isinstance(errors, list):
+        return False
+    new_nodes = {n["id"]: n for n in graph.get("nodes", [])
+                 if isinstance(n, dict) and isinstance(n.get("id"), str)}
+    for error in errors:
+        if not isinstance(error, dict) or error.get("code") != "TYPE_COMPATIBILITY_UNPROVEN":
+            continue
+        match = re.fullmatch(r"/nodes/([0-9]+)/input_bindings/([^/]+)", error.get("path", ""))
+        if not match or int(match[1]) >= len(old_nodes):
+            continue
+        node = old_nodes[int(match[1])]
+        if not isinstance(node, dict) or not isinstance(node.get("id"), str):
+            continue
+        name = match[2].replace("~1", "/").replace("~0", "~")
+        old_bindings = node.get("input_bindings")
+        new_bindings = new_nodes.get(node.get("id"), {}).get("input_bindings")
+        if not isinstance(old_bindings, dict) or not isinstance(new_bindings, dict):
+            continue
+        old, new = old_bindings.get(name), new_bindings.get(name)
+        if (isinstance(old, dict) and old.get("source") in {"state", "input"}
+                and isinstance(new, dict) and "literal" in new
+                and new["literal"] in ({}, [], "", None)):
+            return True
+    return False
 
 
 def _close_objects(schema):

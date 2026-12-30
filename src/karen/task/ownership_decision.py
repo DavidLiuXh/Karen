@@ -41,7 +41,7 @@ def decide(decision, text, candidates: list[Candidate]):
         }:
             return Ownership("clarify", result.reason)
         return result
-    if decision.history_basis not in ("direct", "scope"):
+    if decision.history_basis not in ("direct", "scope", "result"):
         return Ownership("clarify", "missing_basis")
     candidate = candidates[result.slot]
     connections = decision.history_connections
@@ -60,6 +60,9 @@ def decide(decision, text, candidates: list[Candidate]):
             or not _verbatim(c.input_quote, text)
             or not _verbatim(c.prior_quote, e["question"], e["answer"])
             or not _verbatim(c.prior_quote, q.content, a.content)
+            or (decision.history_basis == "result" and not (
+                _verbatim(c.prior_quote, e["answer"]) and _verbatim(c.prior_quote, a.content)
+            ))
         ):
             return Ownership("clarify", "unverified_quote")
     # A short repeated name or generic word is not a connection by itself.

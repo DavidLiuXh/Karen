@@ -296,7 +296,9 @@ async def evaluate_case(
                     "outcome": "execution"
                     if turn.result
                     else ("reply" if turn.response else "clarification"),
-                    "answer": format_result(turn.result)
+                    "answer": format_result(turn.result, delivery_scope=(
+                        session.goal.context.get("delivery_scope", "standard") if session.goal else "standard"
+                    ))
                     if turn.result
                     else (turn.response or "\n".join(session.questions)),
                     "goal": session.goal.model_dump(mode="json") if session.goal else None,

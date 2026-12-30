@@ -326,6 +326,7 @@ async def test_cli_uses_thinking_for_decisions_and_nonthinking_for_memory(
     assert memory_models[0].client is clients[2]
     assert agents[0].engine.config.max_output_tokens == 32768
     assert agents[0].engine.models.planner.model.client is clients[1]
+    assert agents[0].engine.models.planner.lookup_model is memory_models[0]
     assert clients[1].metadata["reasoning_effort"] == "medium"
     assert isinstance(agents[0].engine.models.worker, cli.KarenWorkerModel)
     assert agents[0].engine.models.worker.pack_final_evidence is cache_enabled
@@ -376,6 +377,7 @@ async def test_cli_registers_and_authorizes_all_available_tools(
         "file.create_directory@1.0.0",
         "git.clone@1.0.0",
         "browser.open_local_page@1.0.0",
+        "browser.open_urls@1.0.0",
         "web.read_page@1.0.0",
         "web.read_page@1.1.0",
         "file.download_public_pdfs@1.0.0",
@@ -404,6 +406,7 @@ async def test_cli_registers_and_authorizes_all_available_tools(
         "file.create_directory@1.0.0",
         "git.clone@1.0.0",
         "browser.open_local_page@1.0.0",
+        "browser.open_urls@1.0.0",
     }
     assert len(policy.allowed_reducers) == 3
     output = capsys.readouterr().out

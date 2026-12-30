@@ -187,7 +187,7 @@ class TaskInteraction:
                     return None
                 return await self._select_history_owner(
                     classify_history, text, received_at, source, active,
-                    grounded=grounded, focus_snapshot=current,
+                    grounded=grounded, focus_snapshot=current, recent_reply=recent_reply,
                 )
             if len(found) > 1:
                 return self._choose_history(text, received_at, source, [row for row, *_ in found])
@@ -222,7 +222,7 @@ class TaskInteraction:
             return self._choose_history(text, received_at, source, []) if grounded or (ref and ref.strong) else None
 
     async def _select_history_owner(self, classify, text, received_at, source, implicit, *,
-                                    grounded=False, focus_snapshot=None):
+                                    grounded=False, focus_snapshot=None, recent_reply=None):
         ranked = sorted(implicit, key=lambda record: (
             not (grounded and record[1]["task_id"] == focus_snapshot), -record[0],
         ))
@@ -238,6 +238,7 @@ class TaskInteraction:
         # free chat and existing clarification paths eligible without mixing
         # another project's pending task answers into this request.
         waiting = []
+        waiting_candidates = []
         for task in self.manager.tasks.values():
             if task.state != "waiting" or task.closed:
                 continue
@@ -247,13 +248,18 @@ class TaskInteraction:
                 continue
             waiting.append({"title": decision_excerpt(task.title, 256),
                             "questions": [decision_excerpt(q, 256) for q in session.questions[:2]]})
+            waiting_candidates.append((task, session, task.turn_count))
             if len(waiting) == MAX_UNASSIGNED_WAITING_TASKS:
                 break
         options = {"focused_choice": next(
             (entry["choice"] for entry, (_, row, *_) in zip(slate, displayed, strict=True)
              if row["task_id"] == focus_snapshot), None,
         )} if grounded else {}
-        decision = await classify(text, slate, self.conversation.messages, waiting, **options)
+        # A free-chat answer is a conversational anchor only while it is
+        # actually the latest direct reply. Do not let stale free chat compete
+        # with a more recent task result.
+        recent = self.conversation.messages if recent_reply is not None else ()
+        decision = await classify(text, slate, recent, waiting, **options)
         if self.pending is not None:
             return messages.TASK_SELECT_PENDING
         if self.focus != focus_snapshot or (grounded and self.explicit_focus):
@@ -264,6 +270,25 @@ class TaskInteraction:
                 Candidate(row["task_id"], score, tuple(evidence), session.messages)
                 for score, row, _, session, evidence in displayed
             ])
+            waiting_row = None
+            connection = decision.waiting_connection
+            if connection is not None and 1 <= connection.choice <= len(waiting_candidates):
+                other, cached, turn_count = waiting_candidates[connection.choice - 1]
+                if (not other.closed and other.state == "waiting" and other.turn_count == turn_count
+                        and self.manager.session_for(other) is cached
+                        and connection.input_quote in text
+                        and connection.question_quote in waiting[connection.choice - 1]["questions"]):
+                    waiting_row = {"task_id": other.task_id, "title": other.title}
+            if result.outcome == "attach" and waiting_row is not None:
+                # Both a completed result and a pending question have concrete
+                # independent evidence. Let the existing choice flow resolve it.
+                candidates = [displayed[result.slot][1], waiting_row]
+                result = Ownership("clarify", "waiting_competitor")
+            elif result.outcome == "clarify" and waiting_row is not None:
+                candidates = [*candidates, waiting_row]
+            elif result.outcome == "independent" and waiting_row is not None and result.reason == "not_supported":
+                candidates = [waiting_row]
+                result = Ownership("clarify", "waiting_connection_confirmed")
             if result.outcome == "attach":
                 _, row, task, session, _ = displayed[result.slot]
                 if (task.state == "failed" and not task.closed and not task.save_failed
@@ -286,7 +311,7 @@ class TaskInteraction:
             result = adjudicate(decision, [(score, {e["answer_index"] for e in evidence})
                                            for score, _, _, _, evidence in displayed], hidden_score)
         if result.outcome == "clarify":
-            choice = self._choose_history(text, received_at, source, candidates, limit=capacity)
+            choice = self._choose_history(text, received_at, source, candidates, limit=capacity + int(grounded and waiting_row is not None))
             if result.reason == "failed_task_requires_selection":
                 return choice + "\n" + messages.TASK_HISTORY_FAILED_TURN
             return choice
@@ -307,7 +332,7 @@ class TaskInteraction:
                 # The historical decision also completed normal input routing.
                 # Only validated no-owner decisions can be reused.
                 return UnassignedRoutingCandidate.model_validate(decision.model_dump(exclude={
-                    "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "history_connections",
+                    "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "history_connections", "waiting_connection",
                 }))
             return self._choose_history(text, received_at, source, candidates, limit=capacity) if grounded else None
         _, row, task, session, _ = displayed[result.slot]
@@ -316,7 +341,7 @@ class TaskInteraction:
                 or self.manager.session_for(task) is not session):
             return self._choose_history(text, received_at, source, [])
         routing = InputRouting.model_validate(decision.model_dump(exclude={
-            "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "history_connections", "recent_followup",
+            "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "history_connections", "waiting_connection", "recent_followup",
         }))
         routing._task_answer_index = indices[0]
         routing._historical_answer_indices = indices

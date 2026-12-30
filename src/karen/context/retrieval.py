@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
 from typing import TypedDict
+from unicodedata import normalize
 
 import numpy as np
 from dynamic_graph.models.client import ModelCallError, ModelRequest, expanded_output_budget
@@ -20,6 +22,7 @@ from .contracts import (
     DetailQuery,
     History,
     MemoryHit,
+    PersistenceError,
     QueryAnalysis,
     Ranking,
     RecallQuery,
@@ -27,22 +30,172 @@ from .contracts import (
     TimeRange,
 )
 from .prompts import MEMORY_SYSTEM, QUERY, RERANK, TRUNCATION_REPAIR
+from .recall_scope import recall_scope
 from .storage import digest, encode, terms
+
+DISCUSSION_MAX_SCOPES = 24
+DISCUSSION_MAX_EXCHANGES = 12
+DISCUSSION_READ_BYTES = 64 * 1024
 
 RECALL_TIMEOUT_SECONDS = 600
 RERANK_TIMEOUT_SECONDS = 480
 RERANK_MAX_OUTPUT_TOKENS = 32768
 
 
-def fit_history_messages(messages, budget):
-    """Keep selected event identities and share space by shortening long bodies."""
+_HISTORY_GAP = "\n[…]\n"
+
+
+def history_excerpt(text, limit, *, query="", quotes=()):
+    """Retain bounded original spans, prioritizing cited and topical locations.
+
+    This projection is not a replacement for verbatim history. Missing spans
+    are marked, and callers must retain their incomplete/truncated status.
+    """
+    if len(text) <= limit:
+        return text
+    if limit <= len(_HISTORY_GAP):
+        return ""
+    if limit <= 2 * len(_HISTORY_GAP):
+        return _HISTORY_GAP + text[-(limit - len(_HISTORY_GAP)):]
+    query_quotes = [next(x for x in match if x) for match in re.findall(
+        r'"([^"\n]+)"|“([^”\n]+)”|「([^」\n]+)」', query)]
+    explicit = [q for q in dict.fromkeys(query_quotes)
+                if len(q) <= limit - 2 * len(_HISTORY_GAP)][:8]
+    exact = [q for q in dict.fromkeys(quotes)
+             if isinstance(q, str) and q.strip() and len(q) <= limit - 2 * len(_HISTORY_GAP)
+             and q not in explicit][:16]
+    cues = sorted({w for w in terms(query) if len(w) >= 2 and w not in FALLBACK_STOP_WORDS},
+                  key=lambda w: (-len(w), w))[:24] if query else []
+    explicit_patterns = [re.compile(re.escape(q)) for q in explicit]
+    exact_patterns = [re.compile(re.escape(q)) for q in exact]
+    cue_patterns = [re.compile(
+        r"(?<![a-z0-9_])" + re.escape(w) + r"(?![a-z0-9_])" if w.isascii() else re.escape(w),
+        re.I,
+    ) for w in cues]
+
+    # Reserve space for both endpoints even when the query mentions no exact
+    # term from the answer (for example, a pronoun referring to its result).
+    capacity = limit - 2 * len(_HISTORY_GAP)
+    edge = capacity // 5
+    largest_quote = max((len(q) for q in (*explicit, *exact) if q in text), default=0)
+    edge = min(edge, max(0, (capacity - largest_quote) // 2))
+    middle_size = capacity - 2 * edge
+    candidates = set()
+    for pattern in (*explicit_patterns, *exact_patterns, *cue_patterns):
+        # Bound work even for repetitive sources: only a handful of leading
+        # occurrences and the final occurrence can propose a centered span.
+        first = []
+        last = None
+        for hit in pattern.finditer(text):
+            if len(first) < 4:
+                first.append(hit)
+            last = hit
+        if last is None:
+            continue
+        for hit in (*first, last):
+            offset = hit.start() - max(0, (middle_size - len(hit[0])) // 2)
+            start = max(0, min(offset, len(text) - middle_size))
+            candidates.add(start)
+    if not candidates:
+        available = limit - len(_HISTORY_GAP)
+        head = available // 2
+        return text[:head] + _HISTORY_GAP + text[-(available - head):]
+
+    def score(start):
+        sample = text[start:start + middle_size]
+        return (sum(p.search(sample) is not None for p in explicit_patterns),
+                sum(p.search(sample) is not None for p in exact_patterns),
+                sum(len(w) for w, p in zip(cues, cue_patterns) if p.search(sample)), start)
+
+    middle = max(candidates, key=score)
+    spans = sorted([(0, edge), (middle, middle + middle_size), (len(text) - edge, len(text))])
+    merged = []
+    for start, end in spans:
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    # If a long exact quote consumes the center budget, keep a gap marker
+    # around the omitted endpoints, even when no endpoint text fits.
+    segments = []
+    previous = 0
+    for start, end in merged:
+        if start > previous:
+            segments.append(_HISTORY_GAP)
+        segments.append(text[start:end])
+        previous = end
+    if previous < len(text):
+        segments.append(_HISTORY_GAP)
+    return "".join(segments)
+
+
+def history_excerpt_bytes(text, budget, *, query="", quotes=()):
+    if len(text.encode()) <= budget:
+        return text
+    limit = min(len(text), budget)
+    while limit:
+        excerpt = history_excerpt(text, limit, query=query, quotes=quotes)
+        actual = len(excerpt.encode())
+        if actual <= budget:
+            return excerpt
+        limit = min(limit - 1, limit * budget // actual)
+    return ""
+
+
+def _history_quotes(memories, selected_ids):
+    result = {}
+    for memory in memories:
+        if memory is None or memory.verification_state != "supported":
+            continue
+        for source in memory.sources:
+            if source.event_id in selected_ids and source.quote:
+                result.setdefault(source.event_id, []).append(source.quote)
+    return result
+
+
+def history_payload_preview(payload, *, query, quotes=(), limit=600):
+    """Keep reranking's locating clues on the same bounded original-span path."""
+    # The wire field is a preview string of the JSON payload, not a parser
+    # input; preserve literal JSON escaping when highlighting a source quote.
+    return history_excerpt_bytes(
+        encode(payload), limit, query=query, quotes=[encode(q)[1:-1] for q in quotes],
+    )
+
+
+def _history_visible(event, query, analysis):
+    # Summaries may carry globally reusable facts, but a raw dialogue
+    # preview must remain in the current project and requested time range.
+    return (event.project_id == query.project_id
+            and event.request_id != query.request_id
+            and event.event_id not in query.exclude_event_ids
+            # The general raw-history route keeps the task's initial reference
+            # clock across clarification. As in the pre-repair implementation,
+            # apply the explicit requested time window / known-at constraint.
+            and (analysis.time_range is None or
+                 analysis.time_range.start <= event.occurred_at < analysis.time_range.end)
+            and (analysis.time_mode != "known_at" or event.occurred_at <= analysis.at))
+
+
+def fit_history_messages(messages, budget, *, query="", originals=None, cited_quotes=None):
+    """Keep event identities while shortening original, relevant spans to fit."""
     messages = [dict(message) for message in messages]
+    # The archive-recovery caller also packs unindexed role/content messages.
+    # Keep an internal positional copy, without adding synthetic event IDs.
+    original_bodies = [(originals or {}).get(m.get("event_id"), m["content"]) for m in messages]
+    cited_quotes = cited_quotes or {}
     while len(encode(messages).encode()) > budget:
-        longest = max(messages, key=lambda message: len(message["content"].encode()), default=None)
-        if longest is None or not longest["content"]:
+        index = max(range(len(messages)), key=lambda i: len(messages[i]["content"].encode()),
+                    default=None)
+        if index is None or not messages[index]["content"]:
             return []  # Even provenance alone cannot fit this boundary.
-        content = longest["content"]
-        longest["content"] = content[:len(content) // 2]
+        longest = messages[index]
+        quote = (longest.get("source") or {}).get("quote")
+        quotes = (*cited_quotes.get(longest.get("event_id"), ()), quote)
+        longest["content"] = history_excerpt(
+            original_bodies[index], len(longest["content"]) // 2, query=query, quotes=quotes,
+        )
         longest["truncated"] = True
     return messages
 
@@ -81,6 +234,7 @@ FALLBACK_STOP_WORDS = frozenset(
 
 
 class RecallState(TypedDict, total=False):
+    discussion_search: bool
     query: RecallQuery
     deadline: float
     analysis: QueryAnalysis
@@ -94,6 +248,123 @@ class RecallState(TypedDict, total=False):
     anchors: list
     ranking: Ranking
     result: RecallResult
+
+
+def _discussion_normal(value):
+    return normalize("NFKC", value).casefold()
+
+
+def _discussion_term(value):
+    key = _discussion_normal(value.strip())
+    if not 2 <= len(key) <= 80:
+        return None
+    if key.isascii():
+        if len(key) < 3 or not any(c.isalpha() for c in key):
+            return None
+        return re.compile(r"(?<![a-z0-9_])" + re.escape(key) + r"(?![a-z0-9_])")
+    return re.compile(re.escape(key))
+
+
+async def discussion_exchanges(service, query, analysis, memories):
+    """Recover distinct original exchanges, independently of semantic top-k.
+
+    Only verified, topic-matched memory records already in the owner's
+    retrieval scope can nominate request IDs. Raw reads remain project/time
+    scoped and capped; they do not search another project's journal.
+    """
+    raw_query = _discussion_normal(query.text)
+    entities = [p for entity in analysis.entities[:8]
+                if (p := _discussion_term(entity)) and p.search(raw_query)]
+    if not entities:
+        return [], False
+
+    def matches(text):
+        normalized = _discussion_normal(text or "")
+        return any(p.search(normalized) for p in entities)
+
+    excluded = set(query.exclude_event_ids)
+    scopes, supporting, supporting_quotes = {}, {}, {}
+    for memory in memories.values():
+        if (memory.layer != "m2" or memory.verification_state != "supported"
+                or memory.request_id == query.request_id
+                or (memory.scope.kind != "global" and memory.scope.project_id != query.project_id)
+                or not matches(memory.text)):
+            continue
+        anchors = [source for source in memory.sources if source.event_id not in excluded
+                   and source.source_role in ("user", "assistant")
+                   and source.occurred_at < query.current_time_utc
+                   and (analysis.time_range is None or
+                        analysis.time_range.start <= source.occurred_at < analysis.time_range.end)
+                   and (analysis.time_mode != "known_at" or source.occurred_at <= analysis.at)]
+        if not anchors:
+            continue
+        # Match original user wording first; assistant anchors still find
+        # follow-ups or spelling variants whose answer uses the full topic.
+        priority = max((matches(source.quote) and source.source_role == "user",
+                        source.occurred_at) for source in anchors)
+        supporting.setdefault(memory.request_id, set()).update(source.event_id for source in anchors)
+        for source in anchors:
+            if source.quote:
+                supporting_quotes.setdefault(source.event_id, []).append(source.quote)
+        if memory.request_id not in scopes or priority > scopes[memory.request_id]:
+            scopes[memory.request_id] = priority
+    ranked = sorted(scopes, key=lambda key: (scopes[key], key), reverse=True)
+    partial = len(ranked) > DISCUSSION_MAX_SCOPES
+    results, seen = [], set()
+    for request_id in ranked[:DISCUSSION_MAX_SCOPES]:
+        pairs = await service._io(
+            service.storage.discussion_pairs, request_id=request_id,
+            cited_ids=supporting[request_id], excluded_ids=excluded,
+            time_range=analysis.time_range, captured_before=query.current_time_utc,
+            known_at=analysis.at if analysis.time_mode == "known_at" else None,
+            limit=7,
+        )
+        partial |= len(pairs) > 6
+        for pair in pairs[:6]:
+            try:
+                q = await service.load_event(pair["user_event_id"], max_bytes=DISCUSSION_READ_BYTES)
+                event = await service.load_event(pair["reply_event_id"], max_bytes=DISCUSSION_READ_BYTES)
+            except (PersistenceError, OSError, ValueError):
+                partial = True
+                continue
+            # Raw provenance remains authoritative; SQL adjacency cannot
+            # authorize another project or a different captured conversation.
+            if (q.project_id != query.project_id or event.project_id != query.project_id
+                    or q.request_id != request_id or event.request_id != request_id
+                    or q.conversation_id != event.conversation_id
+                    or q.event_type != "user_message" or event.event_type != "assistant_message"
+                    or q.event_id in excluded or event.event_id in excluded
+                    or not all(e.occurred_at < query.current_time_utc and
+                               (analysis.time_range is None or
+                                analysis.time_range.start <= e.occurred_at < analysis.time_range.end)
+                               and (analysis.time_mode != "known_at" or e.occurred_at <= analysis.at)
+                               for e in (q, event))):
+                continue
+            q_text, text = q.payload.get("content"), event.payload.get("content")
+            if not all(isinstance(value, str) and value.strip() for value in (q_text, text)):
+                continue
+            # A grounded summary may resolve a typo or name omitted in the
+            # original. It can support only the exact pair it cites.
+            if not (matches(q_text) or matches(text)
+                    or {q.event_id, event.event_id} & supporting[request_id]):
+                continue
+            fingerprint = re.sub(r"[^\w]+", "", _discussion_normal(q_text))
+            if fingerprint in seen:
+                continue
+            if len(results) >= DISCUSSION_MAX_EXCHANGES:
+                return results, True
+            seen.add(fingerprint)
+            question = history_excerpt_bytes(q_text, 420, query=query.text,
+                                             quotes=supporting_quotes.get(q.event_id, ()))
+            answer = history_excerpt_bytes(text, 680, query=query.text,
+                                           quotes=supporting_quotes.get(event.event_id, ()))
+            partial |= question != q_text or answer != text
+            results.append({
+                "request_id": request_id, "user_event_id": q.event_id, "reply_event_id": event.event_id,
+                "occurred_at": q.occurred_at.isoformat(),
+                "question": question, "answer": answer,
+            })
+    return results, partial
 
 
 def time_bounds(value):
@@ -474,11 +745,15 @@ class Retriever:
     async def analyze(self, state):
         query = state["query"]
         degraded = list(state["degraded"])
+        scope = recall_scope(query.text)
+        discuss_subject = (scope is None or scope.kind != "collection") and (
+            query.discussion_review or (scope is not None and scope.kind == "detail")
+        )
         try:
             analysis = await self.call(
                 state,
                 "memory_query",
-                QUERY,
+                QUERY + ("\n回顾讨论主题使用 kind=detail，entities 仅填具体主题；日期仍限制讨论范围。" if discuss_subject else ""),
                 {
                     "text": query.text,
                     "timezone": query.timezone,
@@ -498,6 +773,11 @@ class Retriever:
             self.report_degradation("QUERY_ANALYSIS_FAILED", error)
             analysis = QueryAnalysis(search_text=query.text, time_mode="unspecified")
             degraded.append("QUERY_ANALYSIS_FAILED")
+        if discuss_subject:
+            analysis = analysis.model_copy(update={
+                "kind":"detail","recall_needed":True,"dialogue_dependency":"needed",
+                "requires_task_selection":False,
+            })
         if query.time_constraint:
             analysis = analysis.model_copy(update={"time_range": query.time_constraint, "recall_needed": True})
         elif (
@@ -509,7 +789,7 @@ class Retriever:
             analysis = analysis.model_copy(update={
                 "recall_needed": False, "recall_reason": "bound_delivery_and_current_task",
             })
-        return {"analysis": analysis, "degraded": degraded}
+        return {"analysis": analysis, "discussion_search": discuss_subject, "degraded": degraded}
 
     async def retrieve(self, state):
         query, analysis = state["query"], state["analysis"]
@@ -579,7 +859,7 @@ class Retriever:
             recent = await self.service.recent(query, analysis)
             # Retrieved evidence may predate the recent window. Give its actual
             # sources admission priority, then fill unused slots with recent clues.
-            known_ids = set()
+            known_ids = set(query.exclude_event_ids)
             for mid in primary:
                 for source in eligible[mid].sources:
                     if len(anchors) >= 24:
@@ -589,14 +869,14 @@ class Retriever:
                     try:
                         event = await self.service.load_event(source.event_id)
                         known_ids.add(source.event_id)
-                        if event.request_id != query.request_id:
+                        if _history_visible(event, query, analysis):
                             anchors.append(event)
                     except Exception:
                         degraded.append("HISTORY_SOURCE_UNAVAILABLE")
             for event in recent:
                 if len(anchors) >= 24:
                     break
-                if event.event_id not in known_ids:
+                if event.event_id not in known_ids and _history_visible(event, query, analysis):
                     anchors.append(event)
                     known_ids.add(event.event_id)
         return {
@@ -620,15 +900,19 @@ class Retriever:
                 )}
             return {"ranking": Ranking(ranking=[])}
         records = {mid for bundle in state["bundles"].values() for mid in bundle}
+        history_quotes = _history_quotes(
+            (state["memories"][mid] for mid in sorted(records)),
+            {event.event_id for event in state["anchors"]},
+        )
         anchors = [
             {
                 "event_id": e.event_id,
                 "request_id": e.request_id,
                 "event_type": e.event_type,
                 "occurred_at": e.occurred_at.isoformat(),
-                "payload_preview": encode(e.payload)
-                .encode()[:600]
-                .decode("utf-8", errors="ignore"),
+                "payload_preview": history_payload_preview(
+                    e.payload, query=state["query"].text, quotes=history_quotes.get(e.event_id, ()),
+                ),
             }
             for e in state["anchors"]
         ]
@@ -828,20 +1112,28 @@ class Retriever:
             m1.sort(key=lambda hit: hit.fusion_rank)
             m2.sort(key=lambda hit: hit.fusion_rank)
         history_messages = []
+        history_originals, history_quotes = {}, {}
         if ranking.history_status == "selected":
             events = {e.event_id: e for e in state["anchors"]}
             selected = sorted(
                 (events[eid] for eid in ranking.selected_event_ids), key=lambda e: e.occurred_at
             )
+            history_quotes = _history_quotes(
+                (memories.get(mid) for mid, _, _ in ranked),
+                {event.event_id for event in selected},
+            )
             for event in selected:
                 text = event.payload.get("content") or encode(
                     {k: v for k, v in event.payload.items() if k != "context"}
                 )
+                history_originals[event.event_id] = text
+                excerpt = history_excerpt(text, 2400, query=query.text,
+                                          quotes=history_quotes.get(event.event_id, ()))
                 message = {
                     "event_id": event.event_id,
                     "request_id": event.request_id,
-                    "content": text[:2400],
-                    "truncated": len(text) > 2400,
+                    "content": excerpt,
+                    "truncated": excerpt != text,
                     "occurred_at": event.occurred_at.isoformat(),
                 }
                 source = await self.service.source_ref(
@@ -849,15 +1141,18 @@ class Retriever:
                     "/payload/content"
                     if isinstance(event.payload.get("content"), str)
                     else "/payload",
-                    text[:1000] if isinstance(event.payload.get("content"), str) else "",
+                    "",  # The event locator is sufficient for a multi-span excerpt.
                 )
                 message["role"] = source.source_role
                 message["source"] = source.model_dump(mode="json")
                 # The body already carries this excerpt; retain its locator only.
-                if source.quote and source.quote in message["content"]:
+                if isinstance(event.payload.get("content"), str):
                     message["source"].pop("quote", None)
                 history_messages.append(message)
-            history_messages = fit_history_messages(history_messages, 11 * 1024)
+            history_messages = fit_history_messages(
+                history_messages, 11 * 1024, query=query.text,
+                originals=history_originals, cited_quotes=history_quotes,
+            )
             used += len(encode(history_messages).encode())
         history_status = ranking.history_status
         all_history_events = len(history_messages) == len(ranking.selected_event_ids)
@@ -1044,6 +1339,16 @@ class Retriever:
             details.sort(key=lambda hit: (hit.source.occurred_at, hit.source.sequence or 0))
             if detail_status != "complete":
                 degraded.append("DETAIL_SEARCH_" + detail_status.upper())
+        exchanges = []
+        if state.get("discussion_search"):
+            try:
+                async with asyncio.timeout(max(0, min(5, state["deadline"] - time.monotonic()))):
+                    exchanges, partial = await discussion_exchanges(self.service, query, analysis, memories)
+                if partial:
+                    degraded.append("DISCUSSION_EVIDENCE_PARTIAL")
+            except (TimeoutError, PersistenceError, OSError, ValueError) as error:
+                self.report_degradation("DISCUSSION_EVIDENCE_UNAVAILABLE", error)
+                degraded.append("DISCUSSION_EVIDENCE_UNAVAILABLE")
         coverage = {
             "complete": not degraded,
             "recall_needed": analysis.recall_needed,
@@ -1067,10 +1372,11 @@ class Retriever:
         result = RecallResult(
             status="degraded"
             if degraded
-            else ("ok" if m1 or m2 or details or history_messages else "empty"),
+            else ("ok" if m1 or m2 or details or history_messages or exchanges else "empty"),
             m1=m1,
             m2=m2,
             details=details,
+            discussion_exchanges=exchanges,
             history=history,
             related_request_ids=ranking.related_request_ids if history_status == "selected" else [],
             snapshot_revision=state["revision"],
@@ -1130,8 +1436,15 @@ class Retriever:
                     "messages": fit_history_messages(
                         result.history.messages,
                         len(encode(result.history.messages).encode()) - overflow,
+                        query=query.text, originals=history_originals, cited_quotes=history_quotes,
                     ),
                 }),
+            })
+        while len(encode(result.context()).encode()) > budgets.context_bytes and result.discussion_exchanges:
+            result = result.model_copy(update={
+                "discussion_exchanges": result.discussion_exchanges[:-1],
+                "status": "degraded",
+                "degradations": list(dict.fromkeys([*result.degradations, "DISCUSSION_EVIDENCE_PARTIAL"])),
             })
         if result.degradations and result.coverage["complete"]:
             result = result.model_copy(update={"coverage": {**result.coverage, "complete": False}})

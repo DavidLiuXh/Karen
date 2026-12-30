@@ -108,6 +108,15 @@ _RELATION_CUES = re.compile(r"关系|关联|区别|联系|对比|比较|差异|�
 _QUERY_FRAME = re.compile(r"请问|请帮我|请给出|帮我|能不能|可不可以|详细|怎么理解|"
                           r"是什么意思|为什么|是什么|怎么样|有哪些|如何|是否|有没有|"
                           r"能否|有什么|之间|有关|这一轮|上次提到的|前面提到的|之前提到的")
+# Discussion-history wording describes the source and breadth, not the subject.
+# Remove whole phrases before forming CJK n-grams (not just individual words).
+_DISCUSSION_FRAME = re.compile(
+    r"(?:(?:我们|你我|咱们)(?:以前|之前|过去|先前|曾经)?(?:讨论|聊|谈|说|提到|探讨|交流)(?:过|了)?"
+    r"|(?:哪些|什么)(?:方面|内容|话题|主题|问题)(?:的问题)?"
+    r"|\b(?:we (?:have )?(?:discussed|covered|talked about)|"
+    r"what (?:topics|aspects|questions)(?: did we (?:discuss|cover|talk about))?)\b)",
+    re.I,
+)
 # Expand a shared subject in coordinated labels, e.g. “X一期与二期”.
 # This is a search hint only and is never presented to the model as a fact.
 _ORDINAL = r"[零〇一二三四五六七八九十百0-9]{1,4}(?:期|号|版|段|类|层|代|型|组|款)"
@@ -124,11 +133,27 @@ _IMPLICIT_EXCHANGES = 3
 _HISTORY_EXCERPT_BYTES = 640
 
 
+_SHORT_QUESTION_FRAME = re.compile(r"当前|目前|现在")
+_SHORT_CJK = re.compile(r"(?=([\u3400-\u9fff]{2}))")
+
+
+def short_topic_spans(text):
+    """Return short object cues, not question scaffolding or joined fragments."""
+    if not 4 <= len(text.strip()) <= 192:
+        return ()
+    def blank(match):
+        return " " * len(match[0])
+
+    content = _SHORT_QUESTION_FRAME.sub(blank, _QUERY_FRAME.sub(blank, text))
+    return tuple((m.start(), m[1]) for m in _SHORT_CJK.finditer(content))
+
+
 def implicit_topic_cues(text):
     """Inexpensive retrieval only; lexical overlap never decides ownership."""
     if not 3 <= len(text.strip()) <= 1200:
         return {}
-    topic = _RELATION_CUES.sub(" ", _QUERY_FRAME.sub(" ", _normal(text)))
+    raw_topic = _DISCUSSION_FRAME.sub(" ", _normal(text))
+    topic = _RELATION_CUES.sub(" ", _QUERY_FRAME.sub(" ", raw_topic))
     min_cjk = 3 if _RELATION_CUES.search(text) or _BACK.search(text) else 4
     cues = {term: score for term, score in _query_cues(topic).items()
             if (term.isascii() and not term.isdigit() and term not in _COMMON_WORDS)
@@ -161,14 +186,18 @@ def implicit_task_evidence(cues, session, *, query=""):
             ranked.append((i, question.content, prose, terms))
     if not ranked:
         return 0, []
-    exhibits, covered = [], set()
+    exhibits, covered, questions, signatures = [], set(), set(), set()
     while ranked and len(exhibits) < _IMPLICIT_EXCHANGES:
         pick = max(ranked, key=lambda row: (
-            sum(cues[t] for t in row[3] - covered), sum(cues[t] for t in row[3]), row[0],
+            sum(cues[t] for t in row[3] - covered), frozenset(row[3]) not in signatures,
+            row[1] not in questions,
+            sum(cues[t] for t in row[3]), row[0],
         ))
         ranked.remove(pick)
         i, question, answer, terms = pick
         covered.update(terms)
+        questions.add(question)
+        signatures.add(frozenset(terms))
         exhibits.append({
             "answer_index": i,
             "question": passage_excerpt(question, cues, query, limit=_HISTORY_EXCERPT_BYTES),

@@ -376,3 +376,78 @@ async def test_invalid_skip_decision_falls_back_to_recall_with_degradation(tmp_p
         assert "QUERY_ANALYSIS_FAILED" in result.degradations
     finally:
         await service.close()
+
+
+@pytest.mark.parametrize("with_date", [False, True])
+async def test_discussion_review_recovers_distinct_originals_after_restart(tmp_path, with_date):
+    from dynamic_graph import ModelResponse
+
+    class TopicModel(MemoryModel):
+        def extract_event(self, source):
+            output = super().extract_event(source)
+            for summary in output["summaries"]:
+                summary["text"] = summary["text"].replace("Rfat", "Raft")
+            return output
+
+        async def generate(self, request):
+            response = await super().generate(request)
+            if request.role == "memory_query":
+                response.payload["entities"] = ["Raft"]
+            return response
+
+    model = TopicModel()
+    model.kind = "collection"  # The exact misclassification from the user test.
+    model.time_mode = "unspecified"
+    def service():
+        return ContextMemory(root_dir=tmp_path, model=model, embeddings=LocalEmbeddings())
+    writer = service()
+    await writer.start()
+    try:
+        seeds = [
+            ("Raft 选举超时怎么设？", "应随机化超时。", "e1", None, 15),
+            ("Rfat 的日志冲突怎么解决？", "从匹配的位置重放。", "e2", None, 16),
+            ("Raft 快照何时生成？", "日志积累后可以截断。", "e3", None, 16),
+            ("Raft 选举超时怎么设？", "应设置随机超时。", "e4", None, 16),
+            ("Raft 私有专题怎么做？", "仅供私有项目。", "private", "p", 16),
+            ("Craft 工具用法？", "这与共识无关。", "other", None, 16),
+            ("Raft 未来问题？", "测试未来时间。", "future", None, 19),
+        ]
+        for question, answer, request_id, scope, day in seeds:
+            for index, (kind, text) in enumerate((("user_message", question), ("assistant_message", answer))):
+                e = event(text, request=request_id, kind=kind, occurred_at=datetime(2026, 12, day, 9, index, tzinfo=UTC))
+                writer.submit(e.model_copy(update={"project_id": scope, "conversation_id": "previous-cli-session"}))
+        await writer.flush()
+    finally:
+        await writer.close()
+
+    reader = service()
+    await reader.start()
+    try:
+        from karen.context.contracts import TimeRange
+        time_range = TimeRange(start=datetime(2026, 12, 16, tzinfo=UTC),
+                               end=datetime(2026, 12, 17, tzinfo=UTC)) if with_date else None
+        q = RecallQuery(text="我们讨论过关于 Raft 的哪些方面？", timezone="Asia/Shanghai",
+                        current_time_utc=datetime(2026, 12, 18, tzinfo=UTC),
+                        conversation_id="new-after-restart", request_id="new",
+                        discussion_review=True, time_constraint=time_range)
+        result = await reader.recall(q)
+        assert result.collection is None
+        assert result.coverage["query_kind"] == "detail"
+        assert "COLLECTION_INCOMPLETE" not in result.degradations
+        assert {e["request_id"] for e in result.discussion_exchanges} == {"e2", "e3", "e4"}
+        assert sum("选举超时" in e["question"] for e in result.discussion_exchanges) == 1
+        assert any(e["question"].startswith("Rfat") and "匹配" in e["answer"] for e in result.discussion_exchanges)
+        assert all(e["user_event_id"] and e["reply_event_id"] for e in result.discussion_exchanges)
+        for e in result.discussion_exchanges:
+            assert (await reader.load_event(e["user_event_id"])).payload["content"] == e["question"]
+        unrelated = await reader.recall(q.model_copy(update={
+            "text": "我们以前聊过什么？", "request_id": "no-topic",
+        }))
+        assert not unrelated.discussion_exchanges
+        ordinary = await reader.recall(q.model_copy(update={"discussion_review": False, "time_constraint": None}))
+        assert ordinary.collection is None
+        assert ordinary.coverage["query_kind"] == "detail"
+        assert {item["request_id"] for item in ordinary.discussion_exchanges} >= {"e2", "e3"}
+        assert sum("选举超时" in item["question"] for item in ordinary.discussion_exchanges) == 1
+    finally:
+        await reader.close()

@@ -5,7 +5,7 @@ from typing import Literal
 
 from ..context.passages import narrative, passage_excerpt
 from ..intent.ownership import _matches
-from .historical import implicit_topic_cues
+from .historical import implicit_topic_cues, short_topic_spans
 
 _LIMIT = 640
 _RELATION = re.compile(r"(?:是否|是不是|是)?属于|归入|归属|算不算|是否算|与.+?(?:有何|什么)关系")
@@ -75,15 +75,18 @@ def recall_exchanges(search, session):
             candidates.append((i, q.content, prose, terms, weight))
     if not candidates:
         return 0, []
-    exhibits, covered = [], set()
+    exhibits, covered, questions, signatures = [], set(), set(), set()
     for _ in range(min(3, len(candidates))):
         selected = max(candidates, key=lambda x: (
-            x[4], sum(search.cues[t] for t in x[3] - covered),
+            x[4], sum(search.cues[t] for t in x[3] - covered), frozenset(x[3]) not in signatures,
+            x[1] not in questions,
             sum(search.cues[t] for t in x[3]), x[0],
         ))
         candidates.remove(selected)
         i, q, a, terms, weight = selected
         covered.update(terms)
+        questions.add(q)
+        signatures.add(frozenset(terms))
         exhibits.append((weight, {
             "answer_index": i,
             "question": passage_excerpt(q, search.cues, search.query, subjects=search.subject,
@@ -102,9 +105,9 @@ def recall_short_exchanges(text, session):
     This is an independent candidate hint. A single shared term never
     admits a task.
     """
-    if not 4 <= len(text.strip()) <= 192:
+    spans = short_topic_spans(text)
+    if not spans:
         return 0, []
-    spans = [(m.start(), m.group(1)) for m in re.finditer(r"(?=([\u3400-\u9fff]{2}))", text)]
     exhibits = []
     for i in range(1, len(session.messages)):
         q, a = session.messages[i-1:i+1]
@@ -122,7 +125,18 @@ def recall_short_exchanges(text, session):
         if not terms or len(terms) < 2:
             continue
         exhibits.append((len(terms), i, q.content, prose, terms))
-    exhibits = sorted(exhibits, key=lambda e: (-e[0], -e[1]))[:3]
+    selected, covered, questions, signatures = [], set(), set(), set()
+    while exhibits and len(selected) < 3:
+        pick = max(exhibits, key=lambda e: (
+            len(e[4] - covered), frozenset(e[4]) not in signatures,
+            e[2] not in questions, e[0], e[1],
+        ))
+        exhibits.remove(pick)
+        selected.append(pick)
+        covered.update(pick[4])
+        questions.add(pick[2])
+        signatures.add(frozenset(pick[4]))
+    exhibits = selected
     excerpts = []
     for _, i, q, prose, terms in sorted(exhibits, key=lambda e: e[1]):
         cues = dict.fromkeys(sorted(terms), 4)

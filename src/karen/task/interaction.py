@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from dynamic_graph.models.client import ModelCallError
 
 from ..context.contracts import decision_excerpt
-from ..intent.ownership import MAX_HISTORY_ALTERNATIVES, project_task_ownership
+from ..intent.ownership import MAX_HISTORY_ALTERNATIVES, project_task_ownership, waiting_quote_matches
 from ..intent.recognizer import InputRouting, Message, UnassignedRoutingCandidate
 from ..message import messages
 from .addressing import task_reference_ids
@@ -18,12 +18,16 @@ from .historical import (
     implicit_topic_cues,
     matching_answers,
 )
-from .history_recall import completed_evidence, lookup_terms, merge_ownership_candidates
+from .history_recall import (
+    completed_evidence,
+    lookup_terms,
+    merge_ownership_candidates,
+    select_exchange_portfolio,
+)
 from .ownership import Ownership, adjudicate, recall_exchanges, recall_short_exchanges, search_for
 from .ownership_decision import Candidate, decide
 from .storage import TaskStorageError
-
-MAX_UNASSIGNED_WAITING_TASKS = 8
+from .waiting_recall import select_waiting
 
 
 class TaskInteraction:
@@ -172,11 +176,18 @@ class TaskInteraction:
                     indices = projected.candidate_answer_indices
                     if not indices:
                         return None
-                    # Include the latest exchange and up to two relevant older ones.
-                    indices = list(dict.fromkeys([indices[-1], *indices]))[:3]
-                    evidence = [{"answer_index": i, "question": projected.messages[i-1]["content"],
-                                 "answer": projected.messages[i]["content"]} for i in sorted(indices)
-                                if projected.messages[i-1]["role"] == "user"]
+                    # Keep the latest result for implicit references, but compare
+                    # both recall lanes for the other two bounded evidence slots.
+                    projected_pairs = [
+                        {"answer_index": i, "question": projected.messages[i-1]["content"],
+                         "answer": projected.messages[i]["content"]} for i in sorted(set(indices))
+                        if projected.messages[i-1]["role"] == "user"
+                    ]
+                    historical_pairs = next((e for _, row, _, _, e in active
+                                             if row["task_id"] == current), [])
+                    evidence = select_exchange_portfolio(
+                        projected_pairs, historical_pairs, text, required=(indices[-1],),
+                    )
                     if not evidence:
                         return None
                     score = next((score for score, row, *_ in active if row["task_id"] == current), 0)
@@ -221,8 +232,20 @@ class TaskInteraction:
         except (ModelCallError, OSError, sqlite3.Error, TaskStorageError, ValueError, TimeoutError):
             return self._choose_history(text, received_at, source, []) if grounded or (ref and ref.strong) else None
 
+    def _waiting_selection(self, text):
+        snapshots = []
+        for task in self.manager.tasks.values():
+            if task.state != "waiting" or task.closed:
+                continue
+            session = self.manager.session_for(task)
+            if any(session.user_context.get(key) != self.session.user_context.get(key)
+                   for key in ("project_id", "reply_channel")):
+                continue
+            snapshots.append((task, session, task.turn_count))
+        return select_waiting(text, snapshots)
+
     async def _select_history_owner(self, classify, text, received_at, source, implicit, *,
-                                    grounded=False, focus_snapshot=None, recent_reply=None):
+                                    grounded=False, focus_snapshot=None, recent_reply=None, waiting_selection=None):
         ranked = sorted(implicit, key=lambda record: (
             not (grounded and record[1]["task_id"] == focus_snapshot), -record[0],
         ))
@@ -237,20 +260,8 @@ class TaskInteraction:
         # Completed tasks are only one possible interpretation. Keep the last
         # free chat and existing clarification paths eligible without mixing
         # another project's pending task answers into this request.
-        waiting = []
-        waiting_candidates = []
-        for task in self.manager.tasks.values():
-            if task.state != "waiting" or task.closed:
-                continue
-            session = self.manager.session_for(task)
-            if any(session.user_context.get(key) != self.session.user_context.get(key)
-                   for key in ("project_id", "reply_channel")):
-                continue
-            waiting.append({"title": decision_excerpt(task.title, 256),
-                            "questions": [decision_excerpt(q, 256) for q in session.questions[:2]]})
-            waiting_candidates.append((task, session, task.turn_count))
-            if len(waiting) == MAX_UNASSIGNED_WAITING_TASKS:
-                break
+        waiting, waiting_candidates = (waiting_selection if waiting_selection is not None
+                                       else self._waiting_selection(text))
         options = {"focused_choice": next(
             (entry["choice"] for entry, (_, row, *_) in zip(slate, displayed, strict=True)
              if row["task_id"] == focus_snapshot), None,
@@ -277,8 +288,10 @@ class TaskInteraction:
                 if (not other.closed and other.state == "waiting" and other.turn_count == turn_count
                         and self.manager.session_for(other) is cached
                         and connection.input_quote in text
-                        and connection.question_quote in waiting[connection.choice - 1]["questions"]):
+                        and waiting_quote_matches(connection.question_quote, waiting[connection.choice - 1]["questions"])):
                     waiting_row = {"task_id": other.task_id, "title": other.title}
+            if connection is not None and waiting_row is None:
+                return self._choose_history(text, received_at, source, candidates)
             if result.outcome == "attach" and waiting_row is not None:
                 # Both a completed result and a pending question have concrete
                 # independent evidence. Let the existing choice flow resolve it.
@@ -286,9 +299,13 @@ class TaskInteraction:
                 result = Ownership("clarify", "waiting_competitor")
             elif result.outcome == "clarify" and waiting_row is not None:
                 candidates = [*candidates, waiting_row]
-            elif result.outcome == "independent" and waiting_row is not None and result.reason == "not_supported":
-                candidates = [waiting_row]
-                result = Ownership("clarify", "waiting_connection_confirmed")
+            elif result.outcome == "independent" and waiting_row is not None:
+                if result.reason == "ambiguous":
+                    candidates = [*candidates, waiting_row]
+                    result = Ownership("clarify", "waiting_competitor")
+                elif result.reason == "not_supported":
+                    candidates = [waiting_row]
+                    result = Ownership("clarify", "waiting_connection_confirmed")
             if result.outcome == "attach":
                 _, row, task, session, _ = displayed[result.slot]
                 if (task.state == "failed" and not task.closed and not task.save_failed
@@ -316,7 +333,9 @@ class TaskInteraction:
                 return choice + "\n" + messages.TASK_HISTORY_FAILED_TURN
             return choice
         if result.outcome == "independent":
-            if (result.reason == "not_supported" and decision.task_relation == "new"
+            if decision.discussion_review:
+                self.manager.observer.emit("task.discussion_review", data={"shown_candidates": len(displayed)})
+            if (displayed and not decision.discussion_review and result.reason == "not_supported" and decision.task_relation == "new"
                     and decision.recent_followup == "none"
                     and (decision.history_rejected_choice not in range(1, len(displayed) + 1)
                          or decision.history_rejection not in ("different_object", "different_scope"))):
@@ -331,9 +350,15 @@ class TaskInteraction:
             if result.reason == "not_supported":
                 # The historical decision also completed normal input routing.
                 # Only validated no-owner decisions can be reused.
-                return UnassignedRoutingCandidate.model_validate(decision.model_dump(exclude={
+                routing = UnassignedRoutingCandidate.model_validate(decision.model_dump(exclude={
                     "history_owner", "history_ambiguous", "history_answer_indices", "history_basis", "history_rejected_choice", "history_rejection", "history_connections", "waiting_connection",
                 }))
+                if routing.discussion_review:
+                    routing._discussion_sources = tuple(
+                        {"task_id": row["task_id"], "title": candidate["title"], "exchanges": candidate["exchanges"]}
+                        for candidate, (_, row, _, _, _) in zip(slate, displayed, strict=True)
+                    )
+                return routing
             return self._choose_history(text, received_at, source, candidates, limit=capacity) if grounded else None
         _, row, task, session, _ = displayed[result.slot]
         indices = result.answer_indices
@@ -419,6 +444,17 @@ class TaskInteraction:
             recovered = await self._recover_history(
                 agent, text, received_at, source, recent_reply=latest_direct, grounded=True,
             )
+            if recovered is None and self.focus is None and self.pending is None:
+                try:
+                    waiting_selection = self._waiting_selection(text)
+                    if waiting_selection[0]:
+                        recovered = await self._select_history_owner(
+                            agent.intent.classify_ownership, text, received_at, source, [],
+                            grounded=True, recent_reply=latest_direct,
+                            waiting_selection=waiting_selection,
+                        )
+                except (ModelCallError, OSError, sqlite3.Error, TaskStorageError, ValueError, TimeoutError):
+                    return self._choose_history(text, received_at, source, [])
             if isinstance(recovered, UnassignedRoutingCandidate):
                 self.focus = None
             elif recovered is not None:
@@ -462,19 +498,23 @@ class TaskInteraction:
                     agent, text, received_at, source, recent_reply=latest_direct,
                 )
             reuse = isinstance(recovered, UnassignedRoutingCandidate)
+            if reuse and recovered.discussion_review and chat_available:
+                return await self._answer_conversation(agent, self.conversation, text, recovered, received_at)
             if recovered is not None and not reuse:
                 return recovered
             waiting = [
                 task for task in self.manager.tasks.values()
                 if task.state == "waiting" and not task.closed
             ]
-            if 0 < len(waiting) <= MAX_UNASSIGNED_WAITING_TASKS:
+            if waiting:
                 try:
-                    summaries = [
-                        {"title": task.title, "questions": self.manager.session_for(task).questions}
-                        for task in waiting
-                    ]
-                    if all(task["questions"] for task in summaries):
+                    summaries, _ = self._waiting_selection(text) if not reuse else ([], [])
+                    if not reuse and not summaries:
+                        waiting = []
+                    if reuse or (summaries and all(task["questions"] for task in summaries)):
+                        # Preserve the ownerless classifier's existing Python
+                        # interface; the grounded wire representation is a list.
+                        summaries = [{**item, "questions": tuple(item["questions"])} for item in summaries]
                         pair = self.conversation.messages[-2:] if chat_available and latest_direct else ()
                         options = {"recent_conversation": pair} if len(pair) == 2 else {}
                         classify_ownerless = getattr(agent.intent, "classify_ownerless", agent.intent.classify)
@@ -485,6 +525,8 @@ class TaskInteraction:
                             self.pending is None and self.focus is None
                             and classified.task_relation == "new"
                         ):
+                            if classified.discussion_review and chat_available:
+                                return await self._answer_conversation(agent, self.conversation, text, classified, received_at)
                             if isinstance(classified, UnassignedRoutingCandidate):
                                 followup = classified.recent_followup
                                 raw = classified.model_dump(exclude={"recent_followup"})
@@ -554,7 +596,7 @@ class TaskInteraction:
             except (ModelCallError, ValueError, TimeoutError):
                 # Preserve the established task path and its raw-input failure handling.
                 routing = None
-            if routing is not None and routing.conversation_answer:
+            if routing is not None and (routing.conversation_answer or routing.discussion_review):
                 return await self._answer_conversation(agent, self.conversation, text, routing, received_at)
             if routing is not None and routing.task_relation == "continue":
                 return self.accept(

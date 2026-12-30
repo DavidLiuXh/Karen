@@ -360,6 +360,7 @@ class RecallQuery(Contract):
     project_id: str | None = None
     current_task_messages: list[dict[str, JsonValue]] = Field(default_factory=list)
     bound_delivery: dict[str, JsonValue] | None = None
+    discussion_review: bool = False
 
     @model_validator(mode="after")
     def valid_clock(self):
@@ -527,16 +528,20 @@ class RecallResult(Contract):
     degradations: list[str] = Field(default_factory=list)
     coverage: dict[str, JsonValue] = Field(default_factory=dict)
     collection: dict[str, JsonValue] | None = None
+    discussion_exchanges: list[dict[str, JsonValue]] = Field(default_factory=list)
 
     def context(self) -> dict[str, JsonValue]:
         """A bounded, sourced JSON package; never includes vectors or credentials."""
         data = self.model_dump(mode="json")
+        if not self.discussion_exchanges:
+            data.pop("discussion_exchanges", None)
         for layer in ("m1", "m2"):
             data[layer] = [hit.context() for hit in getattr(self, layer)]
         data["details"] = [hit.context() for hit in self.details]
         return data
 
 MATCHING_EXCERPT_BYTES = 1024
+REVIEW_EXCERPT_BYTES = 4096
 
 
 def decision_excerpt(text: str, max_bytes: int) -> str:

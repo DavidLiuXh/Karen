@@ -502,6 +502,29 @@ class ContextMemory:
             )
             return result
 
+    @staticmethod
+    def _conversation_detail_fields(event, payload):
+        """Implicit expansion projects business evidence, not engine scaffolding.
+
+        Explicit source references and the raw detail API still resolve the
+        original event without projection. No original data is removed.
+        """
+        if event.event_type == "goal_created":
+            for key in ("objective", "inputs", "success_criteria"):
+                if key in payload:
+                    yield from text_fields(payload[key], "/payload/" + key)
+            context = payload.get("context")
+            if isinstance(context, dict):
+                for key in ("constraints", "supporting_facts", "user_context", "conversation"):
+                    if key in context:
+                        yield from text_fields(context[key], "/payload/context/" + key)
+        elif event.event_type == "task_result":
+            for key in ("outputs", "execution_status", "output_complete", "diagnostics"):
+                if key in payload:
+                    yield from text_fields(payload[key], "/payload/" + key)
+        else:
+            yield from text_fields(payload, "/payload")
+
     async def _search_details(self, query: DetailQuery) -> DetailSearchResult:
         self._require_started()
         scope = query.model_dump(mode="json", exclude={"sources", "text"})
@@ -573,7 +596,8 @@ class ContextMemory:
                     else:
                         fields.extend(text_fields(value, source.pointer))
                 if not refs:
-                    fields = list(text_fields(data["payload"], "/payload"))
+                    fields = list(self._conversation_detail_fields(event, data["payload"])
+                                  if query.view == "conversation" else text_fields(data["payload"], "/payload"))
                 for pointer, text in fields:
                     if not isinstance(text, str) or not text or "/memory" in pointer:
                         continue

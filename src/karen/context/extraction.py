@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 from dataclasses import replace
 from datetime import date, datetime
 from typing import TypedDict
@@ -22,6 +24,7 @@ from .contracts import (
     BatchExtraction,
     Extraction,
     FactCandidate,
+    FactDecision,
     PersistenceError,
     Scope,
     StoredMemory,
@@ -38,6 +41,7 @@ from .todos import (
     preserve_relative_summary_dates,
     quote_offset,
 )
+from .verification_wire import COMPACT_V1, PREFIX_V2, compact_existing, prefix_existing, verifier_wire_bytes
 
 EXTRACTION_WINDOW = 12
 PREFERENCE_HISTORY_LIMIT = 8
@@ -80,6 +84,8 @@ class Extractor:
         self.io = io
         self.embed = embed
         self.observer = observer
+        self.verification_wire = os.getenv("KAREN_MEMORY_VERIFY_WIRE", PREFIX_V2 if (getattr(model, "metadata", {}) or {}).get("memory_query_history_prefix_supported") is True else "")
+        self._previous_verifier_rows = ()
         graph = StateGraph(ExtractionState)
         graph.add_node(
             "extract",
@@ -108,7 +114,7 @@ class Extractor:
         graph.add_edge("commit", END)
         self.graph = graph.compile()
 
-    async def call(self, role, instruction, inputs, schema, *, validate=None, parse=None):
+    async def call(self, role, instruction, inputs, schema, *, validate=None, legacy_repair_wire=None, parse=None):
         await self.background_ready()
         request = ModelRequest(
             role=role,
@@ -193,10 +199,15 @@ class Extractor:
                     elif isinstance(error, BatchEvidenceRepair):
                         scoped_repair = True
                         repair_instruction += prompt_text.BATCH_ENTRY_EVIDENCE_REPAIR
+                    elif "invalid_evidence" in feedback:
+                        repair_instruction += prompt_text.EXTRACTION_EVIDENCE_REPAIR
                     if attempt:
                         raise ModelCallError("MODEL_RESPONSE_INVALID",
                             "Memory evidence repair exhausted", details={"validation": feedback},
                         ) from error
+                if legacy_repair_wire is not None:
+                    instruction, inputs = legacy_repair_wire
+                    self.observer.emit("memory.verify.compact_wire_fallback", data={"version": self.verification_wire})
                 repair_inputs = dict(inputs)
                 if scoped_repair:
                     failed = set(feedback["invalid_entries"])
@@ -277,6 +288,15 @@ class Extractor:
         if source == ("task_result", "/payload/execution_status"):
             value = self._visible_source_value(event, pointer)
             return value if value in ("COMPLETED", "FAILED", "CANCELLED") else None
+        if source == ("task_result", "/payload/phase"):
+            value = self._visible_source_value(event, pointer)
+            return value if value in ("reception", "planning", "validation", "saving", "compilation",
+                                      "execution", "output", "finalization", "recording") else None
+        if event.event_type == "task_result" and re.fullmatch(r"/payload/diagnostics/[0-9]+/(code|phase|severity|action)", pointer):
+            value = self._visible_source_value(event, pointer)
+            # A whole diagnostic identifier or enum is an exact machine value,
+            # not a guessed quote or a user fact. Never repair free-form text.
+            return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,127}", value) else None
         if event.event_type == "goal_created" and pointer in {
             "/payload/inputs/a_share_trade_date",
             "/payload/inputs/us_market_session_date",
@@ -318,15 +338,40 @@ class Extractor:
                     try:
                         source = await self.io(self.storage.source, evidence, allowed)
                     except ValueError as error:
-                        if str(error) != "SOURCE_TEXT_REQUIRES_QUOTE" or isinstance(candidate, FactCandidate):
+                        if isinstance(candidate, FactCandidate):
                             raise
-                        quote = self._metadata_quote(allowed[evidence.event_id], evidence.pointer)
-                        if quote is None:
+                        origin = allowed.get(evidence.event_id)
+                        if origin is None:
                             raise
-                        source = await self.io(
-                            self.storage.source, evidence.model_copy(update={"quote": quote}), allowed,
-                        )
-                        restored_metadata = True
+                        if str(error) == "INVALID_SOURCE_POINTER" and origin.event_type == "task_result" and (
+                            evidence.pointer.startswith("/payload/") and not evidence.pointer.startswith("/payload/outputs/")
+                            and isinstance(evidence.quote, str) and evidence.quote
+                        ):
+                            # Correct the omitted RunResult outputs wrapper only.
+                            # Exact path and exact visible quote must both match;
+                            # no arbitrary global quote search or invented evidence.
+                            fixed = "/payload/outputs/" + evidence.pointer.removeprefix("/payload/")
+                            try:
+                                visible = pointer_value(self.extraction_inputs([origin])[0], fixed)
+                            except (ValueError, TypeError, KeyError, IndexError):
+                                raise error
+                            if not isinstance(visible, str) or evidence.quote not in visible:
+                                raise error
+                            source = await self.io(self.storage.source,
+                                evidence.model_copy(update={"pointer": fixed}), allowed)
+                            self.observer.emit("memory.source_pointer_restored", data={
+                                "source_event_id": evidence.event_id, "pointer": fixed,
+                                "method": "exact_outputs_envelope"})
+                        elif str(error) == "SOURCE_TEXT_REQUIRES_QUOTE":
+                            quote = self._metadata_quote(origin, evidence.pointer)
+                            if quote is None:
+                                raise
+                            source = await self.io(
+                                self.storage.source, evidence.model_copy(update={"quote": quote}), allowed,
+                            )
+                            restored_metadata = True
+                        else:
+                            raise
                     if source.quote is None:
                         self._visible_source_value(allowed[source.event_id], source.pointer)
                     sources.append(source)
@@ -343,7 +388,7 @@ class Extractor:
                         str(error), invalid_evidence=evidence.model_dump(mode="json")
                     ) from error
             candidate = candidate.model_copy(update={
-                "evidence": [e.model_copy(update={"quote": s.quote})
+                "evidence": [e.model_copy(update={"quote": s.quote, "pointer": s.pointer})
                              for e, s in zip(candidate.evidence, sources, strict=True)],
             })
             if isinstance(candidate, FactCandidate) and direct_fact_evidence(event, sources):
@@ -492,7 +537,12 @@ class Extractor:
                 raise
             # TODO mutations can depend on earlier entries. Keep their original
             # fallback and sequence semantics rather than committing a subset.
-            preserved = {} if capture else checked
+            unresolved = [event_id for event_id in event_ids if event_id not in checked]
+            # A failed tool/assistant/goal row cannot change the todo state.
+            # Keep validated rows, including todo rows, if EVERY unresolved
+            # row is incapable of todo mutations; sequence is still enforced
+            # by next_job. Never retain a subset across an unresolved todo row.
+            preserved = {} if any(captures_todos(events[key]) for key in unresolved) else checked
             unresolved = [event_id for event_id in event_ids if event_id not in preserved]
             await self.io(
                 self.storage.finish_batch_extraction, preserved, checked_models, unresolved,
@@ -558,10 +608,63 @@ class Extractor:
         )
         return {"extraction": extraction, "allowed_events": allowed, "model_info": info}
 
+    @staticmethod
+    def committed_evidence_replay(event, facts, memories):
+        """Reuse a supported assertion only for its identical immutable M3 event."""
+        if len(facts) != 1 or event.event_type != "user_message" or event.redacted_fields:
+            return None
+        fact, = facts
+        if (
+            fact.subject != "user" or fact.inferred_preference
+            or fact.valid_from is not None or fact.valid_to is not None
+            or (event.project_id is not None) != (fact.scope.kind == "project")
+            or fact.scope.project_id != event.project_id
+            or len(fact.evidence) != 1
+            or event.payload != {"content": fact.text}
+        ):
+            return None
+        evidence, = fact.evidence
+        if (
+            evidence.event_id != event.event_id or evidence.pointer != "/payload/content"
+            or evidence.quote != fact.text
+        ):
+            return None
+        # Another record in this subject/scope may be an alias, version, or
+        # conflicting assertion. The normal verifier must see all such cases.
+        scope_records = [
+            old for old in memories.values()
+            if old.layer == "m1" and old.subject == fact.subject and old.scope == fact.scope
+        ]
+        if len(scope_records) != 1:
+            return None
+        old, = scope_records
+        if (
+            old.state != "active" or old.verification_state != "supported"
+            or old.assertion_type != "explicit" or old.revision <= 0
+            or not old.verification_reason or old.prompt_version != PROMPT_VERSION
+            or old.memory_id != stable_id(event.event_id, "m1", fact.candidate_id)
+            or old.fact_key != fact.fact_key or old.text != fact.text
+            or digest(old.value) != digest(fact.value)
+            or old.valid_from is not None or old.valid_to is not None
+            or old.conflict_group_id or old.supersedes or old.corrects
+            or old.request_id != event.request_id or old.recorded_at != event.occurred_at
+            or len(old.sources) != 1
+        ):
+            return None
+        source, = old.sources
+        if (
+            source.source_role != "user" or source.storage_state != "persisted"
+            or source.event_id != evidence.event_id or source.pointer != evidence.pointer
+            or source.quote != evidence.quote or source.occurred_at != event.occurred_at
+        ):
+            return None
+        return old
+
     async def verify(self, state):
         revision, all_memories, vectors = await self.io(self.storage.snapshot)
         event = state["allowed_events"][state["event_id"]]
         facts = state["extraction"].facts
+        reused = self.committed_evidence_replay(event, facts, all_memories)
         exact = [
             m
             for m in all_memories.values()
@@ -572,7 +675,7 @@ class Extractor:
             )
         ]
         query = " ".join(f.text for f in facts)
-        keywords = await self.io(self.storage.keyword_ranks, query)
+        keywords = {} if reused is not None else await self.io(self.storage.keyword_ranks, query)
         preference_history = {}
         expanded = [
             all_memories[mid]
@@ -585,7 +688,7 @@ class Extractor:
         ]
         existing = {m.memory_id: m for m in (*exact, *expanded[:30])}
         info = dict(state["model_info"])
-        if facts and vectors:
+        if reused is None and facts and vectors:
             try:
                 embeddings, tag = await self.embed([query], background=True)
                 similar = await self.io(
@@ -631,7 +734,14 @@ class Extractor:
             )
             return verification
 
-        if facts:
+        if reused is not None:
+            info["verifier_reuse"] = "same_committed_event"
+            verification = await checked_verification(Verification(decisions=[FactDecision(
+                candidate_id=facts[0].candidate_id, verification="supported", operation="reinforce",
+                matched_ids=[reused.memory_id], reason=prompt_text.VERIFY_SAME_EVENT_REUSE_REASON,
+            )]))
+            self.observer.emit("memory.verify.reuse", data={"mode": "same_committed_event"})
+        elif facts:
             cited_event_ids = {source.event_id for fact in facts for source in fact.evidence}
             inputs = {
                 "candidates": [fact.model_dump(mode="json") for fact in facts],
@@ -644,9 +754,43 @@ class Extractor:
             }
             if preference_history:
                 inputs["preference_history"] = self.extraction_inputs(preference_history.values())
+            instruction = VERIFY + (prompt_text.VERIFY_INFERRED_PREFERENCE if preference_history else "")
+            legacy_repair_wire = None
+            if (self.verification_wire == PREFIX_V2 and inputs["existing"]
+                    and verifier_wire_bytes(instruction, inputs) >= 8192):
+                packed = prefix_existing(inputs, self._previous_verifier_rows)
+                if packed is not None:
+                    encoded, ordered = packed
+                    packed_instruction = instruction + prompt_text.VERIFY_PREFIX_EXISTING_V2
+                    before = verifier_wire_bytes(instruction, inputs)
+                    after = verifier_wire_bytes(packed_instruction, encoded)
+                    if after + 512 < before:
+                        self.observer.emit("memory.verify.compact_wire", data={
+                            "version": PREFIX_V2, "original_bytes": before, "compact_bytes": after,
+                            "existing_row_count": len(ordered),
+                            "shared_row_count": sum(row in self._previous_verifier_rows for row in ordered),
+                        })
+                        self._previous_verifier_rows = tuple(ordered)
+                        legacy_repair_wire = instruction, inputs
+                        inputs, instruction = encoded, packed_instruction
+            elif self.verification_wire == COMPACT_V1 and inputs["existing"]:
+                encoded = {
+                    **compact_existing(inputs["existing"]),
+                    **{key: value for key, value in inputs.items() if key != "existing"},
+                }
+                compact_instruction = instruction + prompt_text.VERIFY_COMPACT_EXISTING_V1
+                before = verifier_wire_bytes(instruction, inputs)
+                after = verifier_wire_bytes(compact_instruction, encoded)
+                if after < before:
+                    self.observer.emit("memory.verify.compact_wire", data={
+                        "version": COMPACT_V1, "original_bytes": before, "compact_bytes": after,
+                        "existing_row_count": len(inputs["existing"]),
+                    })
+                    legacy_repair_wire = (instruction, inputs)
+                    inputs, instruction = encoded, compact_instruction
             verification, name = await self.call(
-                "memory_verify", VERIFY + (prompt_text.VERIFY_INFERRED_PREFERENCE if preference_history else ""),
-                inputs, Verification, validate=checked_verification
+                "memory_verify", instruction, inputs, Verification,
+                validate=checked_verification, legacy_repair_wire=legacy_repair_wire,
             )
             info["verifier"] = name
         else:

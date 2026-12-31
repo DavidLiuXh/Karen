@@ -161,3 +161,25 @@ uv run --env-file .env python scripts/check_input_routing.py
 - 两路召回合并后，检查真正会展示的有限候选；对未覆盖的独立线索保留名额，而不是按候选是否曾进入某一路决定。模型仍负责归属，程序校验引文。
 - 待澄清候选在最多八个任务、每个最多两个问题的预算内，先按本轮查询与所有已授权的未答问题比较；只展示相应原文片段。具体待澄清连接与已经完成的上下文仍独立比较。若只有待澄清任务，也复用一次原归属路由；无可核对连接不猜测。
 - 模型选中的原问答是任务归属证明，不保证是最新有效业务结果。交接保留原问题、持续约束、被选原文及有限的同任务后续结果证据；明确订正优先，明确请求旧版本则遵守，不凭历史答复继承执行权限。
+
+### Chat-only answers from recalled evidence
+
+When a request initially requires assessment but the existing clarity call
+establishes that a chat-only answer can be produced from supplied or recalled
+evidence, it may choose answer_from_context. The normal response model and
+evidence review then handle the answer; no goal or planning graph is created.
+Unresolved essential information, new external research, actual operations,
+files, schedules, workflows and multi-stage execution retain the normal path.
+Retries and clarification inherit the original objective's evidence dependency,
+not only its already identified task ID.
+
+### Deterministic single-operation receipt compiler
+
+The goal may declare direct_receipt_capability only when one exact tool call
+satisfies the original request. A registered compiler must independently prove
+the selected input from the visible exchange, match the complete output
+contract, and preserve existing tool/side-effect authorization. Browser link
+opening is the first supported compiler. Unknown links, explicit verification,
+mixed deliverables, and ambiguous or unauthorized inputs use the existing
+planning path. It executes via the same graph engine, approval gate, checkpoint
+and actual tool receipt; graph planning itself needs no model call.

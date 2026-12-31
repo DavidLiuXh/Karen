@@ -278,3 +278,37 @@ needed_fact_keys 是查询线索，不能与存储的机器字段名作硬匹配
 已独立审查、目标和完整执行图匹配的定时例行工作流，在本轮成功完整交付后，可用请求级 `finish_request(..., raw_only=True)` 将本请求尚未处理的 held 事件标记为 skipped。原始用户输入、目标、执行结果、展示内容、任务历史和文件交付照常持久化；不启动后台模型提取或派生索引。该策略只处理当前请求，不能撤销已提取记忆或影响其他请求。失败、等待审批、未知工作流以及用户的后续请求继续走正常记忆流程。
 
 首个适用场景为明确绑定的 GitHub Daily Trending 定时任务。切换 `KAREN_ROUTINE_WORKFLOW_MEMORY=full` 可恢复成功例行任务的原派生记忆流程；默认 `raw_only`。用户主动发起的新问题、反馈和偏好不会受该策略影响。
+
+### Conversation-oriented detail expansion
+
+Implicit expansion of recalled tasks uses the conversation view by default:
+original interactions, business goals and inputs, user constraints, result
+content, material limitations and diagnostics. Generated schema definitions,
+execution instructions, routing metadata, and artifact bookkeeping are not
+replayed as conversation content. Explicit references still resolve against the
+original event, the raw DetailQuery API remains unchanged by default, and
+query analysis selects detail_view=raw when the user needs execution internals.
+The configured context and ranking budgets are not reduced. Coverage records the
+view; original events are neither deleted nor rewritten.
+
+For background extraction, the actual result's outputs wrapper can be restored
+locally for a summary citation only if the exact visible quote matches the exact
+corrected path. Known machine statuses, phases, and diagnostic identifiers may
+supply the whole visible string when the model omits its quote. A failed batch
+repair preserves independently validated entries when all unresolved entries
+are incapable of todo mutations. If any unresolved entry could affect todo
+state, the existing ordered full fallback remains.
+
+### Lossless verification wire and provider prefix cache
+
+On the supported official DeepSeek JSON-mode backend, verification defaults to
+prefix_v2 for sufficiently large inputs when the projected wire is measurably
+smaller. Fixed defaults retain explicit null vs absent fields; the original
+candidate-relevance order is separately recorded. Unchanged records that are
+also authorized in the current request are transmitted in the previous physical
+order, ahead of volatile candidate/events. Previous records never supply
+current values or widen the selected fact set. A full exact reconstruction is
+checked before use. Invalid structured replies still use the normal bounded
+legacy-wire repair and original validation. KAREN_MEMORY_VERIFY_WIRE=off
+opts out; compact_v1 remains supported. Other providers keep the legacy wire
+unless explicitly configured.

@@ -25,6 +25,7 @@ from .observability import Observer
 from .observability.viewer import TraceStore
 from .task.addressing import task_reference_ids
 from .model.local_workers import reviewed_local_workers
+from .task.direct_receipt import compile_direct_receipt
 from .task.exact_save import ExactSave, VERIFY, VERSION, WRITER, build_exact_save
 from .task.resources import ExecutionResources
 from .workflow import CompletedWorkflowRun, ReusableWorkflows, WorkflowRequest
@@ -762,6 +763,10 @@ class Karen:
     ):
         if policy is None:
             policy = self._execution_policy(exact_save=graph_spec is not None, workflow_tools=workflow is not None)
+        if (graph_spec is None and (workflow is None or workflow.status != "matched") and callable(getattr(self.engine, "run_graph", None))):
+            graph_spec = compile_direct_receipt(session.goal, self.engine.list_capabilities(), policy)
+            if graph_spec is not None:
+                self.observer.emit("execution.direct_receipt", data={"capability": session.goal.context["direct_receipt_capability"]})
         recovery = self._approval_options(task_id, turn_id)
         if self.link_run is not None and task_id and turn_id and callable(getattr(self.engine, "resume", None)):
             def link(run_id):

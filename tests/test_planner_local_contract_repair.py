@@ -135,3 +135,33 @@ def test_inheritance_does_not_create_new_constraints_or_override_old_ones(unsafe
     else:
         graph["nodes"][1]["input_schema"]["properties"]["query"].pop("maxLength")
     assert _repair_data_contracts(graph, graph["nodes"], set())["query"] == field
+
+
+@pytest.mark.parametrize("custom", [False,True])
+async def test_planner_exact_presentation_policy_is_not_transmitted_twice(custom):
+    import json
+    from karen.prompt.prompts import ANSWER_PRESENTATION_INSTRUCTION, RESPONSE_INSTRUCTION, RESPONSE_EVIDENCE_INSTRUCTION
+    from karen.model.prompts import FINAL_DELIVERY_PLANNING
+    goal={"objective":"根据前面讨论解释金融概念","inputs":{},"context":{
+          "response_instruction":RESPONSE_INSTRUCTION + ("\n额外的自定义要求。" if custom else ""),
+          "conversation":[{"role":"user","content":"问题"},{"role":"assistant","content":"已有回答"},
+                          {"role":"user","content":"进一步解释"}],
+          "memory":{"m1":[{"memory":{"text":"来源"}}]}}}
+    original=copy.deepcopy(goal)
+    system,repair,schema,_=resources("en")
+    class Capture:
+        async def generate(self,request):
+            self.request=request
+            return ModelResponse({"response_version":"1.0","outcome":"graph","graph":sample(),"diagnostics":[]})
+    base=Capture()
+    await KarenPlannerModel(base).generate(ModelRequest("planner",system,repair,{"goal":goal,"allowed_capabilities":[]},schema))
+    transmitted=base.request.input_data["goal"]["context"]["response_instruction"]
+    assert goal==original
+    assert ANSWER_PRESENTATION_INSTRUCTION in FINAL_DELIVERY_PLANNING
+    if custom:
+        assert transmitted==original["context"]["response_instruction"]
+    else:
+        assert transmitted.endswith(RESPONSE_EVIDENCE_INSTRUCTION)
+        assert ANSWER_PRESENTATION_INSTRUCTION not in transmitted
+        assert ANSWER_PRESENTATION_INSTRUCTION in base.request.system_instruction
+        print("PLANNER-DEDUPE-BYTES",len(original["context"]["response_instruction"].encode()),len(transmitted.encode()))

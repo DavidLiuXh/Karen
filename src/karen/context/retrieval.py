@@ -1267,6 +1267,7 @@ class Retriever:
                         # Replies can omit the entity and query vocabulary entirely.
                         # The verified task boundary supplies the search scope.
                         text="",
+                        view=analysis.detail_view,
                         exclude_event_ids=query.exclude_event_ids,
                         request_id=scope,
                         time_range=detail_range,
@@ -1358,6 +1359,7 @@ class Retriever:
             "dialogue_dependency": analysis.dialogue_dependency,
             "requires_history": analysis.requires_task_selection,
             "detail_status": detail_status,
+            **({"detail_view": analysis.detail_view} if analysis.kind == "detail" else {}),
             "pending_events": len(self.service._pending),
             "visibility": "committed_snapshot_plus_selected_raw_events",
             "relation_mode": "timeline"

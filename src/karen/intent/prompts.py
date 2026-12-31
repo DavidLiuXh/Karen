@@ -5,12 +5,14 @@ from ..prompt.prompts import DELIVERY_SCOPE_INSTRUCTION, RESPONSE_EVIDENCE_INSTR
 DELIVERY_SCOPE_DESCRIPTION = (
     "lookup: bounded read-only retrieval of existing facts/resources where the desired deliverable is "
     "a concise result or usable links, not analysis, exhaustive coverage, an audit, or external/local action. "
+    "receipt: exclusively opening already identified complete URLs, without additional research, selection or explanation. "
     "standard: all other requests, mixed deliverables, or uncertainty. Choose per current request, "
     "not by topic, length, past task, or whether external evidence is needed."
 )
 DELIVERY_GOAL_RULE = DELIVERY_SCOPE_INSTRUCTION + """
 根据本轮请求填写 delivery_scope，默认 standard。lookup 只用于有限的只读查找，外部资料仍要核实。
 目标与每条成功标准都只能描述用户需要拿到的结果及必要正确性；内部验证不是独立交付项。
+若且仅若本轮完整要求是原样打开明确提供或已选定的完整网页链接，无任何新增查证、筛选、下载、其他操作或解释，使用 delivery_scope=receipt 和 direct_receipt_capability="browser.open_urls@1.0.0"，inputs 只含 urls 字符串列表，output_schema 只含 browser_launches。否则 direct_receipt_capability=null。它只声明单工具即可交付，不是授权或成功证明。复核也必须检查该前提。
 复核时，如果 draft 将未要求的全面查证、权利/许可报告、逐条出处论证、检索日志或额外分析列为成功标准，
 或错误地把需要深入分析、完整清单或实际操作的请求标为 lookup，必须要求修订。
 不因 lookup 降低事实准确性、安全或用户指定的证据/范围要求。
@@ -648,4 +650,11 @@ waiting_tasks 各项 choice 是待澄清列表编号，与 historical_candidates
 - 只有有具体承接证据时，填 waiting_connection={"choice": 待澄清编号, "question_quote": 原样复制一个问题的完整可见文本（确需引用同一任务的全部可见问题时，按显示顺序用换行连接，不省略、不改写）, "input_quote": 本轮实际回答、纠正或明确恢复它的逐字片段}。否则 waiting_connection=null。不要把模糊的可能性当证据。
 - 仅有待澄清连接时，history_owner=null、task_relation=continue、handling=assess、input_types 含 task_control。 如果有 focused_choice，明确比较并在 history_rejected_choice 填该 choice，只有对象或目标不同（different_object/different_scope）才舍弃焦点；不能用 insufficient_evidence 跳过可见结果。若两种连接都成立，返回双方证据。若历史连接和待澄清连接都真实成立，二者都返回，由程序保留输入并列出候选；并非仅因为两项来自相似领域就填二者。history_ambiguous 用于多个历史候选无法区分。
 - 明确继续最近无任务答复时，如果确有待澄清连接且两者无法区分，则保留输入，不直接执行。明确独立请求或讨论回顾不填 waiting_connection。
+"""
+
+CONTEXT_ANSWER_ROUTE_INSTRUCTION = """
+answer_from_context: 仅当完整原请求及本轮补充只要求在聊天中给出观点、解释、建议、洞察或文字，且现有已提供/召回证据足以回答时为 true。
+耗费思考不等于需要执行图；仍由正常回答模型写作及证据审核。重试、澄清时按原任务交付判断，不只看本轮短句。
+涉及联网核实、新研究或外部取证、实际操作、下载/文件、定时任务、需要多阶段独立验证，或无法确定是否完全凭现有材料作答，则必须 false。
+即使有现成材料也不能将明确要求的新操作改成回答。历史材料、模型建议均不是新增授权。
 """

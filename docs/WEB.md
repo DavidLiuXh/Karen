@@ -68,3 +68,10 @@ Karen 的 Tavily 搜索和 DeepSeek 网页工具直连供应商 API，HTTPX 不�
 ### 在本机浏览器打开链接
 
 明确要求打开网址或上一轮提供的链接时，使用 `browser.open_urls@1.0.0`。普通查找与取证不会打开浏览器。原样绑定所选 HTTP(S) 网址，按顺序去重，每批最多 16 个；不支持其他协议、内嵌凭据或控制字符。一次审批显示实际网址，确认后才调用系统默认浏览器；不注入脚本、不代为登录、点击或下载，也不验证页面渲染。浏览器自身可能根据站点响应导航、重定向或下载；Karen 仅报告系统打开请求及失败或不确定情况，不自动重复打开。
+
+For sufficiently large worker inputs that may be retried, the supported
+DeepSeek JSON-mode cache path serializes the immutable input before the
+attempt-specific task instruction, regardless of whether pages are represented
+as a flat list or a nested result envelope. The serialized fields and values
+are unchanged; retry limits, validation and fallback behavior are unchanged.
+KAREN_RESEARCH_PAGE_PREFIX_CACHE=off disables this prefix optimization.

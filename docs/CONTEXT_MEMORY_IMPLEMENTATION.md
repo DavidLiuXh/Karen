@@ -312,3 +312,10 @@ checked before use. Invalid structured replies still use the normal bounded
 legacy-wire repair and original validation. KAREN_MEMORY_VERIFY_WIRE=off
 opts out; compact_v1 remains supported. Other providers keep the legacy wire
 unless explicitly configured.
+
+### Latency: concurrent retrieval preparation
+
+Compute the query embedding and read the keyword/history snapshot concurrently.
+The process-local database mutation generation fences the snapshot; a concurrent
+write or index rebuild triggers a fresh snapshot before candidate selection.
+Recall lanes, ranking, evidence budgets and degradation behavior are unchanged.

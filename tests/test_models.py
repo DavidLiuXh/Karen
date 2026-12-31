@@ -352,12 +352,14 @@ async def test_worker_forwards_collected_evidence_over_former_size_limit(monkeyp
     (None, True, False),
     (None, False, False),
 ])
-async def test_planner_only_compacts_builtin_response_policy_without_recall(memory, custom, compact):
+async def test_planner_preserves_evidence_rules_when_deduplicating_builtin_response_policy(memory, custom, compact):
     from dynamic_graph import FakeModelClient, ModelResponse
 
     from karen.model.models import KarenPlannerModel
     from karen.model.prompts import PLANNER_RESPONSE_WITHOUT_RECALL
-    from karen.prompt.prompts import RESPONSE_INSTRUCTION
+    from karen.prompt.prompts import (
+        ANSWER_PRESENTATION_INSTRUCTION, RESPONSE_EVIDENCE_INSTRUCTION, RESPONSE_INSTRUCTION,
+    )
 
     policy = "调用方指定的交付规则" if custom else RESPONSE_INSTRUCTION
     context = {"response_instruction": policy}
@@ -374,8 +376,18 @@ async def test_planner_only_compacts_builtin_response_policy_without_recall(memo
     if compact:
         assert projected == {**context, "response_instruction": PLANNER_RESPONSE_WITHOUT_RECALL}
         assert len(projected["response_instruction"].encode()) < len(policy.encode()) / 2
-    else:
+    elif custom:
         assert projected == context
+    else:
+        # The already-merged planner projection removes only the exact presentation
+        # block duplicated in its system message. Recall evidence and other goal
+        # context must remain identical.
+        assert ANSWER_PRESENTATION_INSTRUCTION in backend.requests[0].system_instruction
+        assert projected == {**context, "response_instruction": (
+            "通用正文要求已完整包含在系统的最终交付规划规则中；以下是补充的证据规则。"
+            + RESPONSE_EVIDENCE_INSTRUCTION
+        )}
+        assert ANSWER_PRESENTATION_INSTRUCTION not in projected["response_instruction"]
     assert request.input_data["goal"]["context"]["response_instruction"] == policy
 
 

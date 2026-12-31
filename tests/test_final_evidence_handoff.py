@@ -259,3 +259,113 @@ async def test_saved_legacy_checkpoint_resumes_without_replanning(tmp_path):
     assert complete.run_id == waiting.run_id
     assert len(worker.requests) == 1 and not planner.requests and tool_calls == [({}, True)]
     assert complete.outputs == {**delivery(), "limitations": [{"description": "必须保留反例"}]}
+
+
+def nested_cards():
+    sources = [f"Synthetic source {i} " + "公开模拟来源。" * 25
+               + f" https://example.org/public/archive/{i}" for i in range(3)]
+    return {
+        "card_a": {"evidence": [{"source": sources[i%3], "text": f"A distinct claim {i}"} for i in range(12)],
+                   "limitations": ["保留甲限制"]},
+        "card_b": {"evidence": [{"source": sources[i%3], "text": f"B contradictory claim {i}"} for i in range(12)],
+                   "limitations": ["保留乙限制"]},
+        "question": "Compare all evidence",
+    }
+
+
+def test_nested_conventional_source_packing_roundtrip():
+    from dynamic_graph.graph.schemas import canonical
+    raw = nested_cards()
+    before = copy.deepcopy(raw)
+    packed = pack_evidence_handoff(raw)
+    assert packed is not None
+    assert packed.bytes_after < packed.bytes_before - 512
+    assert len(packed.data[SOURCE_TABLE]) == 3
+    assert packed.data["card_a"]["evidence"][0][SOURCE_REF] == packed.data["card_b"]["evidence"][0][SOURCE_REF]
+    assert packed.data["card_a"]["limitations"] == ["保留甲限制"]
+    assert canonical(restore_evidence_handoff(packed.data)) == canonical(before)
+    assert raw == before
+
+
+@pytest.mark.parametrize("bad", ["unknown", "leak", "conflicting_fields", "wrong_type"])
+async def test_nested_source_ref_retries_original_when_invalid(tmp_path, bad):
+    raw = nested_cards()
+    source = raw["card_a"]["evidence"][0]["source"]
+    goal = GoalSpec(objective="Review nested synthetic evidence", inputs=raw)
+    desired = {"answer": "A and B", "evidence": [{"source": source, "text": "Both claims"}],
+               "limitations": ["保留甲限制", "保留乙限制"]}
+    row = {"source_ref": "KR_SRC_1", "text": "Both claims"}
+    wrong = {**desired, "evidence": [row]}
+    if bad == "unknown":
+        row["source_ref"] = "KR_SRC_999"
+    elif bad == "leak":
+        wrong["answer"] = "KR_SRC_1"
+    elif bad == "conflicting_fields":
+        row["source"] = "not the original"
+    elif bad == "wrong_type":
+        row["source_ref"] = 1
+    backend = FakeModelClient([wrong, desired])
+    engine = DynamicGraphEngine(config=EngineConfig(runs_dir=tmp_path),
+        models=ModelBindings(FakeModelClient(), KarenWorkerModel(backend, pack_final_evidence=True)))
+    result = await engine.run_graph(goal=goal, graph_spec=graph_for(goal), policy=ExecutionPolicy())
+    assert result.execution_status == "COMPLETED", result.diagnostics
+    assert result.outputs == desired
+    assert len(backend.requests) == 2 and SOURCE_TABLE in backend.requests[0].input_data
+    assert backend.requests[1].input_data == raw
+    assert "source_ref" not in str(backend.requests[1].output_schema)
+
+
+async def test_real_engine_restores_only_exact_source_and_keeps_all_evidence_text(tmp_path):
+    from jsonschema import Draft202012Validator
+    raw = nested_cards()
+    packed = pack_evidence_handoff(raw)
+    source = raw["card_a"]["evidence"][0]["source"]
+    goal = GoalSpec(objective="Review nested synthetic evidence", inputs=raw)
+    desired = {"answer": "A and B", "evidence": [
+        {"source": source, "text": "A new synthesis, not copied"},
+        {"source": "An inline independent citation", "text": "Other evidence"}],
+        "limitations": ["保留甲限制", "保留乙限制"]}
+    wire = {**desired, "evidence": [
+        {"source_ref": "KR_SRC_1", "text": "A new synthesis, not copied"}, desired["evidence"][1]]}
+    backend = FakeModelClient([wire])
+    engine = DynamicGraphEngine(config=EngineConfig(runs_dir=tmp_path),
+        models=ModelBindings(FakeModelClient(), KarenWorkerModel(backend, pack_final_evidence=True)))
+    result = await engine.run_graph(goal=goal, graph_spec=graph_for(goal), policy=ExecutionPolicy())
+    assert result.execution_status == "COMPLETED", result.diagnostics
+    assert result.outputs == desired and len(backend.requests) == 1
+    assert packed is not None
+    Draft202012Validator(backend.requests[0].output_schema).validate(wire)
+    Draft202012Validator(goal.output_schema.document()).validate(result.outputs)
+
+
+def test_specialized_source_schema_does_not_enable_output_reference_wire():
+    from karen.model.evidence_handoff import evidence_output_wire
+    goal = GoalSpec(objective="Synthetic")
+    schema = goal.output_schema.document()
+    schema["properties"]["evidence"]["items"]["properties"]["source"]["maxLength"] = 3
+    projected, enabled = evidence_output_wire(schema, pack_evidence_handoff(nested_cards()))
+    assert not enabled and projected == schema
+
+
+async def test_nested_handoff_observability_contains_only_counts():
+    class Observer:
+        def __init__(self):
+            self.events = []
+
+        def emit(self, event, *, data):
+            self.events.append((event, data))
+
+    raw = nested_cards()
+    reply = {"answer": "A", "evidence": [{"source_ref": "KR_SRC_1", "text": "A fact"}],
+             "limitations": []}
+    backend = FakeModelClient([reply])
+    backend.observer = Observer()
+    req = ModelRequest("worker", "system", "synthesize", raw,
+                       GoalSpec(objective="Test").output_schema.document(),
+                       direct_delivery=True, node_can_retry=True)
+    result = await KarenWorkerModel(backend, pack_final_evidence=True).generate(req)
+    assert result.payload["evidence"][0]["source"] == raw["card_a"]["evidence"][0]["source"]
+    event = next(data for name, data in backend.observer.events if name == "worker.evidence_handoff")
+    assert event["source_refs_restored"] == 1
+    assert event["bytes_before"] > event["bytes_after"]
+    assert all(type(value) is int for value in event.values())

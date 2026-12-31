@@ -149,3 +149,12 @@ uv run ruff format --check src tests scripts
 需要承接旧任务时，用户也可以引用原请求中的明确操作。系统会核对近期实际执行过的原始用户输入，只有引述能唯一定位任务才恢复其历史目标和对话。未执行的澄清记录不参与匹配。命中通过 `memory.history.quoted_request` 记录，主题相同或引述冲突的情况仍由普通召回和澄清处理。
 
 按时间范围统计任务或交互时，`memory.recall.collect` 直接提供集合预览，不经过语义精排或 12 KiB 的语义上下文裁剪。匹配超过 50 条时，`total_matched` 仍记录总数，`display_complete=false` 标明预览范围。
+
+
+## 执行图调度耗时
+
+引擎的 `scheduling.json` 留档本轮使用依赖就绪还是 LangGraph 分阶段调度及选择原因；
+仅符合独立状态、安全能力、预算和单一最终交付条件的图可走新路径。
+`scripts/audit_task_latency.py` 按节点的开始、结束时间和显式依赖计算等待及理论下界，
+不能把理论节省量当成真实耗时下降。默认启用资格检查；如需对照或回退，
+在启动 Karen 前设置 `KAREN_DEPENDENCY_READY_SCHEDULING=off`，不影响原有功能。

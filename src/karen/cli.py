@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from contextlib import AsyncExitStack, nullcontext
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -215,6 +215,20 @@ def create_memory(model, *, rerank_model=None, observer=None, rerank_input_bytes
 def _text_fast_path_mode():
     mode = os.environ.get("KAREN_TEXT_FAST_PATH", "on")
     return mode if mode in {"off", "shadow", "on"} else "off"
+
+
+def create_execution_config(observer, output_limit):
+    options = {}
+    if "dependency_ready_scheduling" in {item.name for item in fields(EngineConfig)}:
+        options["dependency_ready_scheduling"] = (
+            os.environ.get("KAREN_DEPENDENCY_READY_SCHEDULING", "on").lower().strip() == "on"
+        )
+    return EngineConfig(
+        runs_dir=Path.home() / ".Karne" / "runs" if observer.root_dir else Path("runs"),
+        max_output_tokens=output_limit,
+        sensitive_values=observer.sensitive_values,
+        **options,
+    )
 
 
 def create_workflows(model, engine, observer, matching_enabled=False):
@@ -429,11 +443,7 @@ async def converse(
         planner = deepseek_client(reasoning_effort="medium")
         output_limit = await configure_execution_output_limits(planner, backend)
         model = ObservedModel(backend, observer)
-        config = EngineConfig(
-            runs_dir=Path.home() / ".Karne" / "runs" if observer.root_dir else Path("runs"),
-            max_output_tokens=output_limit,
-            sensitive_values=observer.sensitive_values,
-        )
+        config = create_execution_config(observer, output_limit)
         background_model = deepseek_client(thinking=False)
         memory_model = ObservedModel(background_model, observer)
         models = ModelBindings(

@@ -1298,3 +1298,16 @@ def test_memory_budget_defaults_to_128_kib_with_cli_precedence(monkeypatch):
     budgets = MemoryBudgets.from_env(rerank_input_bytes=96 * 1024)
     assert budgets.rerank_input_bytes == 96 * 1024
     assert budgets.context_bytes == MemoryBudgets().context_bytes
+
+
+@pytest.mark.parametrize("configured,expected", [(None, True), ("on", True), ("off", False)])
+def test_dependency_ready_scheduling_defaults_on_and_can_be_disabled(monkeypatch, configured, expected):
+    name = "KAREN_DEPENDENCY_READY_SCHEDULING"
+    if configured is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, configured)
+    config = cli.create_execution_config(cli.Observer(), 4096)
+    if not hasattr(config, "dependency_ready_scheduling"):
+        pytest.skip("Installed graph engine does not provide dependency-ready scheduling")
+    assert config.dependency_ready_scheduling == expected

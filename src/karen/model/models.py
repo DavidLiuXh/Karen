@@ -20,10 +20,12 @@ from ..prompt.prompts import (ANSWER_PRESENTATION_INSTRUCTION, DELIVERY_SCOPE_IN
                               RESPONSE_EVIDENCE_INSTRUCTION, RESPONSE_INSTRUCTION,
                               SOURCE_PRESENTATION_INSTRUCTION)
 from ..tools.output_contracts import prefer_count_contracts
+from .output_normalization import remove_nonsemantic_output_extras
 from .local_workers import try_local_worker
 from .state_names import separate_state_names
 from .limitation_presentation import (presentation_wire, split_presentation, record_internal_limitations)
-from .evidence_handoff import SOURCE_GUIDANCE, has_wire_reference, pack_evidence_handoff
+from .evidence_handoff import (SOURCE_GUIDANCE, OUTPUT_SOURCE_GUIDANCE, has_wire_reference,
+                               pack_evidence_handoff, evidence_output_wire, restore_evidence_output)
 from .planner_schemas import (
     SCHEMA_WIRE_INSTRUCTION,
     compact_planner_instruction,
@@ -246,26 +248,60 @@ class KarenWorkerModel:
             and getattr(request, "node_attempt", 1) == 1 and getattr(request, "node_can_retry", False)
         ):
             packed = pack_evidence_handoff(request.input_data)
+        output_refs = False
+        wire_overhead = 0
+        if packed and mode in {None, "json_mode"}:
+            candidate, output_refs = evidence_output_wire(schema, packed)
+            if output_refs:
+                wire_overhead = (len(json.dumps(candidate, ensure_ascii=False).encode())
+                                 - len(json.dumps(schema, ensure_ascii=False).encode())
+                                 + len(OUTPUT_SOURCE_GUIDANCE.encode("utf-8")))
+                if packed.bytes_before - packed.bytes_after - wire_overhead < 512:
+                    output_refs = False
+                else:
+                    schema = candidate
         response = await self.model.generate(replace(
             request, output_schema=schema,
             input_data=packed.data if packed else request.input_data,
-            system_instruction=f"{guidance}\n{SOURCE_GUIDANCE}" if packed else guidance,
+            system_instruction=(f"{guidance}\n{SOURCE_GUIDANCE}"
+                                + (f"\n{OUTPUT_SOURCE_GUIDANCE}" if output_refs else "")
+                                if packed else guidance),
             task_instruction=(
                 f"{request.task_instruction}\n{LEGACY_LIMITATION_WIRE_INSTRUCTION}"
                 if legacy else request.task_instruction
             ),
         ))
-        if packed and has_wire_reference(response.payload):
+        try:
+            restored_payload, restored_count = restore_evidence_output(
+                response.payload, packed, output_refs,
+            )
+            if packed and has_wire_reference(restored_payload):
+                raise ValueError("Temporary reference outside allowed evidence source field")
+        except ValueError as error:
             # The engine handles the retry using the original, unpacked input.
             raise ModelCallError(
-                "MODEL_RESPONSE_INVALID", "Use original source URLs, not temporary references",
-                retryable=True, usage=response.usage, provider_request_id=response.provider_request_id,
-            )
+                "MODEL_RESPONSE_INVALID", str(error), retryable=True, usage=response.usage,
+                provider_request_id=response.provider_request_id,
+            ) from error
+        if restored_count:
+            response = replace(response, payload=restored_payload)
         metadata = {}
+        if restored_count:
+            metadata["evidence_source_refs_restored"] = restored_count
+        if output_refs:
+            metadata["evidence_handoff_wire_overhead_bytes"] = wire_overhead
         if packed:
             metadata.update(evidence_handoff="shared_source_metadata",
                             evidence_handoff_bytes_before=packed.bytes_before,
                             evidence_handoff_bytes_after=packed.bytes_after)
+            observer = getattr(self.model, "observer", None)
+            if observer is not None:
+                observer.emit("worker.evidence_handoff", data={
+                    "bytes_before": packed.bytes_before,
+                    "bytes_after": packed.bytes_after,
+                    "output_wire_overhead_bytes": wire_overhead if output_refs else 0,
+                    "source_refs_restored": restored_count,
+                })
         payload, internal_indices = split_presentation(
             response.payload, enabled=bool(presentation_instruction),
         )
@@ -280,6 +316,12 @@ class KarenWorkerModel:
                     metadata["limitations_wire"] = "strings_adapted_to_legacy"
                 elif all(isinstance(item, dict) for item in limits):
                     metadata["limitations_wire"] = "legacy_objects_returned"
+        payload, extras = remove_nonsemantic_output_extras(payload, request.output_schema)
+        if extras:
+            metadata["nonsemantic_output_extras_removed"] = extras
+            observer = getattr(self.model, "observer", None)
+            if observer is not None:
+                observer.emit("worker.output_metadata_normalized", data={"fields": extras})
         if presentation_instruction:
             record_internal_limitations(payload, internal_indices)
         if metadata or payload is not response.payload:

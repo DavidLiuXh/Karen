@@ -156,3 +156,20 @@ uv run pytest tests/test_workflow.py tests/test_workflow_revisions.py tests/test
 标准交付的最终模型调用可附带一个可选的展示索引列表，标记不影响用户结论、交付、可信度或后续行动的内部限制，以及正文已充分说明的重复项。列表只供 Karen 展示，不属于执行图的输出契约；原来的 `limitations` 字符串列表或旧版 description 对象列表、证据、原始执行记录全部保留。程序只在完整成功、原始结果摘要校验匹配且索引有效时隐藏相应条目。部分完成、失败、无法确定、历史未分类、自定义输出契约和 JSON 原始输出仍保留原信息。已审查日榜的 HTML 已包含采集备注，交付回执不重复正文中的辅助备注。不开启额外模型调用。通过 `KAREN_LIMITATION_PRESENTATION=full` 恢复原有展示策略。
 
 用户明确要求完整限制、过程或审计细节时，原目标生成阶段标记 `full_limitation_delivery`；该标记使展示分类和已有的内部诊断代码过滤都不适用。常规场景中无法确认展示范围时仍显示限制。
+
+最终或中间模型节点出现封闭对象 Schema 未声明的根级 null 属性，或标准取证/交付结构中精确的 JSON 响应格式标记 `"type":"json_object"` 时，如果其余输出已经完整通过原 Schema，适配器可以去掉这些无业务值的附加字段；保留原模型响应观测记录。任何非空业务值、已声明字段、遗漏必填项或其他结构/类型错误都不会被修改，仍由原校验及重试机制处理。
+
+
+### Final evidence handoff: nested cards and exact citation references
+
+The lossless final-worker wire now recognizes homogeneous evidence rows inside
+nested cards, including the standard `{"source": "...", "text": "..."}` shape.
+It deduplicates only identical source metadata; every row, observation,
+limitation and ordering is retained. For the ordinary final source/text
+evidence schema, an optional wire-only source_ref can select one exact source
+string from the existing table. Karen restores the original string before
+engine validation and persistence, keeps the model's evidence text unchanged,
+and rejects unknown/misplaced references. The next permitted attempt uses the
+full original input and schema without packing. Specialized source schemas,
+small savings, or unavailable retry budget do not use the reference output.
+The existing KAREN_FINAL_EVIDENCE_HANDOFF switch still controls the optimization.

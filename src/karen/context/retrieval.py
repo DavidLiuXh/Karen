@@ -796,18 +796,42 @@ class Retriever:
         degraded = list(state["degraded"])
         vector, tag = None, None
         remaining = min(state["deadline"] - time.monotonic() - 1.5, 8)
-        try:
-            async with asyncio.timeout(max(0, remaining)):
-                values, tag = await self.service.embed([analysis.search_text])
-                vector = values[0]
-        except Exception:
-            degraded.append("VECTOR_RECALL_UNAVAILABLE")
+
+        async def query_embedding():
+            try:
+                async with asyncio.timeout(max(0, remaining)):
+                    values, model_tag = await self.service.embed([analysis.search_text])
+                    return values[0], model_tag, True
+            except Exception:
+                return None, None, False
+
         known_at = analysis.at if analysis.time_mode == "known_at" else None
         budgets = self.service.budgets
-        revision, memories, vectors, keyword, coverage = await self.service._io(
-            self.storage.retrieval_snapshot, analysis.search_text, known_at,
-            budgets.bm25_candidates_per_layer,
-        )
+        snapshot_args = (analysis.search_text, known_at, budgets.bm25_candidates_per_layer)
+        # The lexical/database snapshot and query-vector computation are
+        # independent. Overlap them, then check that no writer changed the
+        # snapshot during the embedding (including embedding invalidation).
+        embed_task = asyncio.create_task(query_embedding())
+        snapshot_task = asyncio.create_task(self.service._io(
+            self.storage.retrieval_snapshot_with_generation, *snapshot_args,
+        ))
+        try:
+            (vector, tag, embedded), (snapshot, generation) = await asyncio.gather(
+                embed_task, snapshot_task,
+            )
+        finally:
+            for pending in (embed_task, snapshot_task):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(embed_task, snapshot_task, return_exceptions=True)
+        if not embedded:
+            degraded.append("VECTOR_RECALL_UNAVAILABLE")
+        if not await self.service._io(self.storage.retrieval_generation_matches, generation):
+            # Equivalent to the old serial order if a concurrent derivation,
+            # index rebuild, or model identity change happened along the way.
+            snapshot = await self.service._io(self.storage.retrieval_snapshot, *snapshot_args)
+            self.service.observer.emit("memory.recall.snapshot_refreshed")
+        revision, memories, vectors, keyword, coverage = snapshot
         if not coverage["bm25_available"]:
             degraded.append("BM25_RECALL_UNAVAILABLE")
             if vector is None:

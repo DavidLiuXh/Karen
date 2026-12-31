@@ -113,6 +113,7 @@ class Storage:
         self.root = root
         self.db = root / "memory.sqlite3"
         self.lock = threading.RLock()
+        self._write_generation = 0
 
     @contextmanager
     def connection(self):
@@ -125,6 +126,11 @@ class Storage:
                 with conn:
                     yield conn
             finally:
+                # The single-owner database's connection lock also protects a
+                # cheap process-local mutation fence. Rollbacks may advance the
+                # fence conservatively; ordinary reads do not.
+                if conn.total_changes:
+                    self._write_generation += 1
                 conn.close()
 
     def initialize(self):
@@ -801,7 +807,22 @@ class Storage:
             }
             return revision, memories, vectors, ranks, coverage
 
+    def retrieval_snapshot_with_generation(self, query, known_at=None, bm25_limit=100):
+        with self.lock:
+            snapshot = self.retrieval_snapshot(query, known_at, bm25_limit)
+            return snapshot, self._write_generation
+
+    def retrieval_generation_matches(self, generation):
+        with self.lock:
+            return generation == self._write_generation
+
     def rebuild_keywords(self):
+        with self.lock:
+            # FTS DDL can change availability without reporting row changes.
+            self._write_generation += 1
+            self._rebuild_keywords()
+
+    def _rebuild_keywords(self):
         with self.connection() as conn:
             conn.execute(FTS_SCHEMA)
             conn.execute("DELETE FROM memory_fts")

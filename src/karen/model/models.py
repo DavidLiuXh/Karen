@@ -16,8 +16,12 @@ from langchain_deepseek import ChatDeepSeek
 from langchain_ollama import OllamaEmbeddings
 from pydantic import TypeAdapter
 
-from ..prompt.prompts import DELIVERY_SCOPE_INSTRUCTION, RESPONSE_INSTRUCTION, SOURCE_PRESENTATION_INSTRUCTION
+from ..prompt.prompts import (ANSWER_PRESENTATION_INSTRUCTION, DELIVERY_SCOPE_INSTRUCTION,
+                              RESPONSE_EVIDENCE_INSTRUCTION, RESPONSE_INSTRUCTION,
+                              SOURCE_PRESENTATION_INSTRUCTION)
 from ..tools.output_contracts import prefer_count_contracts
+from .local_workers import try_local_worker
+from .state_names import separate_state_names
 from .evidence_handoff import SOURCE_GUIDANCE, has_wire_reference, pack_evidence_handoff
 from .planner_schemas import (
     SCHEMA_WIRE_INSTRUCTION,
@@ -43,6 +47,27 @@ from .prompts import (
 
 DEFAULT_OUTPUT_TOKEN_LIMIT = 32768
 
+# Keep this alongside the graph response contract, where a low-reasoning planner
+# is choosing the exact bindings. It applies to the shape of any data source,
+# not particular tool names or user requests.
+DATAFLOW_PREFLIGHT = """
+State field names and node IDs occupy separate namespaces in the graph: choose distinct names.
+Before emitting a graph, trace every binding through the declared producer, state
+and receiver schemas. JSON pointers select values; they cannot convert types.
+An array with only maxItems, or no minItems, permits zero items: /items/0 is NOT
+safe. Even a requested count is not a producer guarantee. Bind /items as a whole
+collection to a compatible batch tool or worker; process legitimate [] explicitly.
+If the consumer expects an array (e.g. URLs, documents, records), have its upstream
+producer emit that array directly and use the same item schema throughout the
+output, state and binding. A string cannot bind to an array parameter. A literal
+singleton array is valid only for a known exact value; never add minItems, dummy
+items or guessed values to force an unknown source into a required slot.
+Use a scalar pointer only when EVERY path segment is guaranteed by actual schemas.
+If the goal requires reading/inspecting candidates before selecting a target, plan
+that registered read/inspection step and bind its returned evidence into selection.
+Search summaries cannot substitute for required content verification; an LLM worker
+cannot independently fetch missing evidence. Keep known targets direct.
+"""
 
 class DeepSeekModelClient(LangChainModelClient):
     def __init__(
@@ -67,6 +92,23 @@ class DeepSeekModelClient(LangChainModelClient):
         self.output_token_limit_source = "default"
         self.thinking = thinking
         self.reasoning_effort = reasoning_effort if thinking else None
+
+    def _render_user_content(self, request):
+        # The engine adds attempt-specific error feedback to task_instruction,
+        # not to the immutable, validated worker input. The upstream adapter's
+        # page-list special case misses nested page envelopes and other large
+        # inputs. Keep all data and fields, place the stable input first on
+        # both initial and final retry calls, and leave all other roles intact.
+        if (
+            getattr(self, "_cache_research_page_prefix", False)
+            and request.role == "worker"
+            and isinstance(request.input_data, (dict, list))
+            and (getattr(request, "node_can_retry", False) or getattr(request, "node_attempt", 1) > 1)
+            and len(json.dumps(request.input_data, ensure_ascii=False, allow_nan=False).encode()) >= 8192
+        ):
+            return json.dumps({"input_data": request.input_data, "task_instruction": request.task_instruction},
+                              ensure_ascii=False, allow_nan=False)
+        return super()._render_user_content(request)
 
     async def generate(self, request):
         try:
@@ -95,6 +137,12 @@ class DeepSeekModelClient(LangChainModelClient):
             **super().metadata,
             "output_token_limit_source": self.output_token_limit_source,
             "thinking": self.thinking,
+            "memory_query_history_prefix_supported": (
+                self.model == "deepseek-flash" and self.mode == "json_mode"
+                and str(self._chat.api_base).rstrip("/") in {
+                    "https://api.deepseek.com", "https://api.deepseek.com/v1",
+                }
+            ),
             "reasoning_effort": self.reasoning_effort,
             "effective_reasoning_effort": (
                 "high" if self.reasoning_effort in {"medium", "xhigh"}
@@ -149,6 +197,9 @@ class KarenWorkerModel:
     async def generate(self, request):
         if request.role != "worker":
             return await self.model.generate(request)
+        local = try_local_worker(request)
+        if local is not None:
+            return local
         props = request.output_schema.get("properties", {})
         final_delivery = (
             isinstance(props, dict) and set(props) == {"answer", "evidence", "limitations"}
@@ -238,6 +289,17 @@ class KarenPlannerModel:
             and context.get("response_instruction") == RESPONSE_INSTRUCTION
         ):
             context["response_instruction"] = PLANNER_RESPONSE_WITHOUT_RECALL
+        elif (context.get("response_instruction") == RESPONSE_INSTRUCTION
+              and ANSWER_PRESENTATION_INSTRUCTION in FINAL_DELIVERY_PLANNING
+              and RESPONSE_INSTRUCTION == ANSWER_PRESENTATION_INSTRUCTION + RESPONSE_EVIDENCE_INSTRUCTION):
+            # FINAL_DELIVERY_PLANNING already includes the entire identical
+            # presentation block verbatim. It is in the planner system message,
+            # so repeating it in the goal data adds no requirement. Preserve
+            # every evidence rule and never project custom/older instructions.
+            context["response_instruction"] = (
+                "通用正文要求已完整包含在系统的最终交付规划规则中；以下是补充的证据规则。"
+                + RESPONSE_EVIDENCE_INSTRUCTION
+            )
         if isinstance(conversation, list) and len(conversation) == 1:
             message = conversation[0]
             if (isinstance(message, dict) and message.get("role") == "user"
@@ -282,7 +344,7 @@ class KarenPlannerModel:
         backend_request = replace(
             request,
             system_instruction=(request.system_instruction + self.web_tool_selection + followup + FINAL_DELIVERY_PLANNING
-                                + LOCAL_EDIT_PLANNING
+                                + LOCAL_EDIT_PLANNING + DATAFLOW_PREFLIGHT
                                 + (PDF_DOWNLOAD_PLANNING if "file.download_public_pdfs" in tools else "")
                                 + (BROWSER_OPEN_PLANNING if "browser.open_urls" in tools else "")),
             input_data=prefer_count_contracts(ordered_data, extra_tools={"web.read_page"}),
@@ -365,6 +427,11 @@ class KarenPlannerModel:
                 usage=response.usage, provider_request_id=response.provider_request_id,
                 raw_response=json.dumps(payload, ensure_ascii=False),
             ) from error
+
+        graph, renamed = separate_state_names(graph)
+        if renamed:
+            response = replace(response, response_metadata={**response.response_metadata,
+                "state_symbol_normalizations": renamed})
 
         # The catalog owns capability contracts. The engine still validates
         # authorization, bindings, writes, and the rest of the candidate graph.

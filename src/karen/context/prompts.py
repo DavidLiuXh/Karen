@@ -56,7 +56,7 @@ facts 至少包含本次 new_event_id 的直接用户或工具证据。若事实
 同时引用该事件的原文；不能把此前已陈述的其他事实重新提取为本次 facts。assistant_message 不新增 facts，
 但其实际回复、列表、参数与结果仍可进入 summaries，不能因此丢失助手提供的历史细节。
 每项都提供 evidence，event_id 必须来自输入；pointer 是事件 JSON 内的实际路径。
-字符串字段的 quote 必须是连续原文。数字、布尔值、null、对象或数组使用 quote=null，pointer 精确定位支持结论的原始值。
+字符串字段的 quote 必须是连续原文，日期、时区、状态、诊断 code、phase 等机器字符串也要逐字引用，不能用 null。数字、布尔值、null、短对象或数组使用 quote=null，pointer 精确定位支持结论的原始值；不要引用整份 artifacts、diagnostics 或输出对象，逐项引用实际所需的叶子值。task_result 的业务字段在 /payload/outputs 下，勿漏掉 outputs 层。
 优先引用最小充分范围。结论依赖多个值时分别引用；仅在确需整体且完整可见时引用小对象或数组。
 来源角色由系统确定，不得伪造。
 没有合适键时准确命名，先考虑已有事实槽位。scope 只能为 global 或有明确项目身份的 project。
@@ -127,6 +127,19 @@ replace 必须有真实变化依据；correct 必须有纠错依据。
 不得把助手重复提及或 GoalSpec 中的旧 memory 当新证据。"""
 
 VERIFY += FACT_SEMANTICS_INSTRUCTION + FACT_EXAMPLES
+
+VERIFY_SAME_EVENT_REUSE_REASON = "复用同一已核验并持久化事件的完整原文证据；不增加新来源。"
+
+VERIFY_COMPACT_EXISTING_V1 = """
+现有事实使用 compact_v1：existing 中每条记录合并 existing_encoding.records 的缺省字段，
+其 sources 中每条来源合并 existing_encoding.sources 的缺省字段；记录中显式字段优先。
+恢复后按同一核验规则处理，不改变候选、记录顺序、来源、作用域、时间或版本。
+"""
+VERIFY_PREFIX_EXISTING_V2 = """
+existing_encoding 使用固定缺省值：每条 existing 和它的每条 sources 合并对应缺省字段，显式字段优先；
+键不存在与值为 null 不同，$karen_absent 列出的键恢复时保持不存在。existing_original_order 按 memory_id 给出原始相关度顺序，
+按此顺序理解恢复后的记录。物理传输顺序仅用于缓存，不能作为优先级，也不能删除或改变记录、候选、原始证据、作用域、时间、版本或决策规则。
+"""
 VERIFY_INFERRED_PREFERENCE = """
 inferred_preference=true 须有本次选择加 preference_history 中一个独立旧任务中语义一致的选择；两项就够，不要求“以后”。
 supporting_choices 只列实际支持的历史选择，引用 /payload/content 中的短连续原文。相同任务的反复提及、
@@ -175,11 +188,13 @@ dialogue_dependency 表示信息来自哪里，requires_task_selection 表示是
 属于直接提供的当前上下文，不是需要从历史重新定位的任务。指代、省略、补充可由它明确解析时
 dialogue_dependency=current_task；只有缺少当前上下文之外的必要历史才 needed；无法判断时 uncertain。
 search_text 保留当前任务已明确的对象与约束；回答澄清时不要仅用短回答搜索，也不要重新询问已给出的信息。
+重试、继续或澄清继承的是原目标，不代表原目标所需个人事实/历史证据已获取；失败或未完成的旧任务若仍缺这些证据，正常召回，不因已绑定任务而跳过。
 话题相似不自动表示延续旧任务。用户持续属性或偏好查询用 facts，
 即使要求列出全部值，也不是任务枚举；默认 time_mode=current、at=null、time_range=null、
 task_status=null；独立属性查询 dialogue_dependency=none，需要解析指代时仍按上下文依赖规则判断。
 仅明确询问过去状态或变化时使用历史时间口径。
 具体经历、对象参数/进度、原话、历史数量及基于这些数字的计算都用 detail。
+detail_view 默认 conversation：召回原始用户/助手内容、目标、业务输入、结果、实质限制和诊断。只有用户明确需要旧执行内部结构（schema、节点、工具元数据、原始运行记录）时用 raw；具体引用的原始来源始终可核对。
 所问对象发生在未来不表示要核验现实状态，先查用户给定的前提；只有明确要求查证时才补外部资料。
 对象属性的推导不是枚举 Karen 任务，不能用 collection 或要求任务历史范围。
 collection 仅在明确枚举/统计 Karen 任务或对话时使用，

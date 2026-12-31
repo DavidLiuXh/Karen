@@ -120,10 +120,11 @@ class EvidenceUse(IntentContract):
 
 
 class GoalDraft(IntentContract):
-    delivery_scope: Literal["standard", "lookup"] = Field(
+    delivery_scope: Literal["standard", "lookup", "receipt"] = Field(
         default="standard",
         description=prompt_text.DELIVERY_SCOPE_DESCRIPTION,
     )
+    direct_receipt_capability: str | None = Field(default=None, description="Exact registered capability name@version only when one known-input operation alone fully satisfies the original request with no lookup, verification, other action, or explanation. Otherwise null. Current compiler supports browser.open_urls@1.0.0.")
     evidence_coverage: list[EvidenceUse] = Field(default_factory=list)
     supporting_facts: list[Text] = Field(
         default_factory=list,
@@ -444,6 +445,7 @@ class ClarificationItem(IntentContract):
 
 
 class ClarityAssessment(IntentContract):
+    answer_from_context: bool = Field(default=False, description="True only for a chat-only answer/insight using sufficient already supplied or recalled evidence; no tool, external lookup, file, side effect, scheduling, or multi-step execution needed. False if uncertain.")
     question_updates: list[QuestionUpdate] = Field(
         default_factory=list, description=prompt_text.CLARITY_ASSESSMENT_QUESTION_UPDATES_DESCRIPTION,
     )
@@ -656,6 +658,18 @@ class IntentRecognizer:
             return guard
         model_inputs = self._model_inputs(state)
         task_context_instruction = _task_context_instruction(model_inputs)
+        session = state["session"]
+        memory = state.get("memory_context") or {}
+        can_answer_from_context = (
+            session.routing.handling == "assess" and session.goal is None
+            and not session.routing.schedule_reminder and not session.routing.capability_question
+            and session.workflow_pending is None and not session.bound_workflow_id
+            and not session.routing.weixin_message
+            and any(memory.get(layer) for layer in ("m1", "m2", "details", "discussion_exchanges"))
+        )
+        clarity_schema = ClarityAssessment.model_json_schema()
+        if not can_answer_from_context:
+            clarity_schema["properties"].pop("answer_from_context", None)
         request = ModelRequest(
             role="intent_clarity",
             system_instruction=(
@@ -664,13 +678,13 @@ class IntentRecognizer:
             task_instruction=CLARITY_TASK_INSTRUCTION + (
                 prompt_text.QUESTION_STATE_INSTRUCTION if state["session"].clarification_items
                 else prompt_text.NEW_QUESTIONS_INSTRUCTION
-            ),
+            ) + (prompt_text.CONTEXT_ANSWER_ROUTE_INSTRUCTION if can_answer_from_context else ""),
             input_data={
                 key: value
                 for key, value in model_inputs.items()
                 if key not in {"routing", "clarity"}
             },
-            output_schema=ClarityAssessment.model_json_schema(),
+            output_schema=clarity_schema,
             timeout_seconds=INTENT_STAGE_TIMEOUT_SECONDS,
             # Thinking and the final structured answer share this budget.
             # Reviews retain this cap and the original shared deadline.
@@ -920,6 +934,14 @@ class IntentRecognizer:
             self.observer.emit(
                 "intent.routing_refined", data={"routing": routing, "basis": "external_information"}
             )
+        elif (can_answer_from_context and clarity.answer_from_context
+              and not clarity.external_information_needed and not session.questions
+              and not clarity.requirement_conflicts and not clarity.selection_criteria_required):
+            routing = session.routing.model_copy(update={
+                "handling": "respond", "reason": "Existing evidence supports a chat-only answer."
+            })
+            result["session"] = session.model_copy(update={"routing": routing})
+            self.observer.emit("intent.routing_refined", data={"routing": routing, "basis": "context_answer"})
         return result
 
     async def classify_ownership(self, user_input, candidates, recent_conversation, waiting_tasks,
@@ -1915,8 +1937,17 @@ class IntentRecognizer:
         clarity = state.get("clarity")
         if clarity and clarity.external_information_needed:
             context["information_to_verify"] = clarity.external_information_needed
-        if draft.delivery_scope == "lookup":
-            context["delivery_scope"] = "lookup"
+        if draft.delivery_scope != "standard":
+            context["delivery_scope"] = draft.delivery_scope
+        output_schema = draft.output_schema
+        if draft.delivery_scope == "receipt" and draft.direct_receipt_capability:
+            context["direct_receipt_capability"] = draft.direct_receipt_capability
+            from ..tools.browser import CAPABILITY, LAUNCHES_SCHEMA
+            if (draft.direct_receipt_capability == CAPABILITY
+                    and set(output_schema.properties or {}) == {"browser_launches"}):
+                output_schema = output_schema.model_copy(update={"properties": {
+                    "browser_launches": SchemaSpec.model_validate(LAUNCHES_SCHEMA),
+                }})
         goal = GoalSpec(
             request_id=session.request_id,
             objective=draft.objective,
@@ -1926,7 +1957,7 @@ class IntentRecognizer:
             ],
             inputs=draft.inputs,
             input_schema=draft.input_schema,
-            output_schema=draft.output_schema,
+            output_schema=output_schema,
             context=context,
         )
         return {"session": session.model_copy(update={"goal": goal})}

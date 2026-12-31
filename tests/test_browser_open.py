@@ -149,7 +149,8 @@ async def test_planner_guidance_is_conditional_and_does_not_add_model_call():
 
 
 @pytest.mark.parametrize("approve", [False, True])
-async def test_browser_effect_requires_bound_approval_and_executes_once(tmp_path, monkeypatch, approve):
+@pytest.mark.parametrize("direct", [False, True])
+async def test_browser_effect_requires_bound_approval_and_executes_once(tmp_path, monkeypatch, approve, direct):
     from dynamic_graph import DynamicGraphEngine, EngineConfig, GraphSpec, ModelBindings
     from intent_helpers import ClarityAwareModel
     from karen import IntentRecognizer, IntentSession, Karen
@@ -181,6 +182,7 @@ async def test_browser_effect_requires_bound_approval_and_executes_once(tmp_path
          "history_connections":[{"answer_index":1,"input_quote":request,"prior_quote":answer}]},
         {"decision":{"outcome":"ready","goal":{
             "objective":"Open the selected report in the browser",
+            **({"delivery_scope":"receipt","direct_receipt_capability":browser.CAPABILITY} if direct else {}),
             "success_criteria":["Report actual launch receipt"],
             "inputs":{"urls":[target]},"input_schema":definition.input_schema,
             "output_schema":definition.output_schema,
@@ -207,7 +209,8 @@ async def test_browser_effect_requires_bound_approval_and_executes_once(tmp_path
     async def execute(session, _policy, token, task_id, turn_id, trace_id, workflow=None, **options):
         return await original_run_goal(session, all_capabilities_policy(engine), token, task_id,
                                        turn_id, trace_id, graph_spec=graph)
-    monkeypatch.setattr(agent, "_run_goal", execute)
+    if not direct:
+        monkeypatch.setattr(agent, "_run_goal", execute)
     manager = TaskManager(agent, store=store)
     ui = TaskInteraction(manager, IntentSession())
     ui.focus = task_id

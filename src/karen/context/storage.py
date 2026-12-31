@@ -521,13 +521,31 @@ class Storage:
                 (*values.values(), event_id),
             )
 
-    def release_request(self, conversation_id, request_id):
+    def release_request(self, conversation_id, request_id, raw_only=False):
+        """Release held events, or retain only their already durable raw records."""
+        scope = (conversation_id, request_id)
         with self.connection() as conn:
+            if raw_only:
+                # Only touch unprocessed events in this exact request. An earlier
+                # extraction, other conversation, or newly arriving user turn
+                # must never be affected by the routine-run policy.
+                skipped = [row[0] for row in conn.execute(
+                    "SELECT e.event_id FROM events e JOIN write_jobs j USING(event_id) "
+                    "WHERE e.conversation_id=? AND e.request_id=? AND j.derived='held'", scope,
+                )]
+                conn.execute(
+                    "UPDATE write_jobs SET derived='skipped',index_state='indexed' "
+                    "WHERE derived='held' AND event_id IN "
+                    "(SELECT event_id FROM events WHERE conversation_id=? AND request_id=?)",
+                    scope,
+                )
+                return skipped
             conn.execute(
                 "UPDATE write_jobs SET derived='batched' WHERE derived='held' AND event_id IN "
                 "(SELECT event_id FROM events WHERE conversation_id=? AND request_id=?)",
-                (conversation_id, request_id),
+                scope,
             )
+            return []
 
     def batch_events(self, event, limit):
         with self.connection() as conn:

@@ -380,6 +380,9 @@ class QueryAnalysis(Contract):
             prompt_text.QUERY_ANALYSIS_KIND_DESCRIPTION
         ),
     )
+    detail_view: Literal["conversation", "raw"] = Field(
+        default="conversation", description="For implicit task expansion: conversation evidence by default; raw only when the user needs prior execution internals, schemas, tool metadata, or logs.",
+    )
     dialogue_dependency: Literal["none", "current_task", "needed", "uncertain"] = Field(
         default="none",
         description=(
@@ -481,6 +484,7 @@ class MemoryHit(Contract):
 
 class DetailQuery(Contract):
     text: str
+    view: Literal["conversation", "raw"] = "raw"
     sources: list[SourceRef] = Field(default_factory=list)
     exclude_event_ids: list[str] = Field(default_factory=list)
     request_id: str | None = None

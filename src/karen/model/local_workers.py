@@ -15,6 +15,8 @@ import os
 from dynamic_graph.models.client import ModelResponse
 from dynamic_graph.graph.schemas import validate_value
 
+from .limitation_presentation import record_internal_limitations
+
 from ..workflow.daily_acceptance import (
     DAILY_URL, _FOOTER, _HEADING, _STATS, _public_pair,
     captured_daily_repositories, _report_rows, reviewed_daily_day,
@@ -162,6 +164,11 @@ def try_local_worker(request):
         return None
     if node=="parse_trending":
         scope.parsed=output
+    elif node=="final_report":
+        # Every ancillary capture detail is already in the delivered HTML
+        # notes. The user-facing receipt retains snapshot date and verified
+        # delivery status; do not repeat those internal capture notes.
+        record_internal_limitations(output, list(range(len(output["limitations"]))))
     if scope.observer is not None:
         scope.observer.emit("worker.local_execution",data={"node":node,"provider_calls":0})
     return ModelResponse(output,usage={"input_tokens":0,"output_tokens":0,

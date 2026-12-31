@@ -125,6 +125,10 @@ class GoalDraft(IntentContract):
         description=prompt_text.DELIVERY_SCOPE_DESCRIPTION,
     )
     direct_receipt_capability: str | None = Field(default=None, description="Exact registered capability name@version only when one known-input operation alone fully satisfies the original request with no lookup, verification, other action, or explanation. Otherwise null. Current compiler supports browser.open_urls@1.0.0.")
+    full_limitation_delivery: bool = Field(
+        default=False,
+        description="True when the user explicitly requests all limitations, verification gaps, process/audit details, or a complete structured limitation list. Such user-requested information must not be filtered as ancillary. Otherwise false.",
+    )
     evidence_coverage: list[EvidenceUse] = Field(default_factory=list)
     supporting_facts: list[Text] = Field(
         default_factory=list,
@@ -1937,6 +1941,8 @@ class IntentRecognizer:
         clarity = state.get("clarity")
         if clarity and clarity.external_information_needed:
             context["information_to_verify"] = clarity.external_information_needed
+        if draft.full_limitation_delivery:
+            context["full_limitation_delivery"] = True
         if draft.delivery_scope != "standard":
             context["delivery_scope"] = draft.delivery_scope
         output_schema = draft.output_schema

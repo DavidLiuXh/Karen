@@ -25,7 +25,7 @@ from karen.agent import Karen
 from karen.context import ContextEvent, ContextMemory
 from karen.intent import IntentRecognizer, IntentSession
 from karen.model.models import deepseek_client, memory_embeddings
-from karen.model.response import format_result
+from karen.model.response import format_result, result_display_options
 from karen.observability import ObservedModel, Observer
 
 from .clarification import assess_steps, summarize_dimensions, trace_origins
@@ -296,9 +296,7 @@ async def evaluate_case(
                     "outcome": "execution"
                     if turn.result
                     else ("reply" if turn.response else "clarification"),
-                    "answer": format_result(turn.result, delivery_scope=(
-                        session.goal.context.get("delivery_scope", "standard") if session.goal else "standard"
-                    ))
+                    "answer": format_result(turn.result, **result_display_options(session.goal))
                     if turn.result
                     else (turn.response or "\n".join(session.questions)),
                     "goal": session.goal.model_dump(mode="json") if session.goal else None,

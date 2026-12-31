@@ -22,6 +22,7 @@ from ..prompt.prompts import (ANSWER_PRESENTATION_INSTRUCTION, DELIVERY_SCOPE_IN
 from ..tools.output_contracts import prefer_count_contracts
 from .local_workers import try_local_worker
 from .state_names import separate_state_names
+from .limitation_presentation import (presentation_wire, split_presentation, record_internal_limitations)
 from .evidence_handoff import SOURCE_GUIDANCE, has_wire_reference, pack_evidence_handoff
 from .planner_schemas import (
     SCHEMA_WIRE_INSTRUCTION,
@@ -31,6 +32,7 @@ from .planner_schemas import (
 )
 from .prompts import (
     FINAL_DELIVERY_PLANNING,
+    LEGACY_LIMITATION_WIRE_INSTRUCTION,
     FOCUSED_DELIVERY_FIELDS,
     BROWSER_OPEN_PLANNING,
     LOCAL_EDIT_PLANNING,
@@ -183,8 +185,19 @@ WORKER_SCHEMA_RULE = (
 )
 
 
+LEGACY_LIMITATION_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {"description": {"type": "string"}},
+        "required": ["description"],
+        "additionalProperties": False,
+    },
+}
+
+
 class KarenWorkerModel:
-    """Keep provider selection and output validation unchanged."""
+    """Simplify legacy delivery at the model boundary, not in the execution graph."""
 
     def __init__(self, model, *, pack_final_evidence=False):
         self.model = model
@@ -200,43 +213,79 @@ class KarenWorkerModel:
         local = try_local_worker(request)
         if local is not None:
             return local
-        props = request.output_schema.get("properties", {})
-        final_delivery = (
-            isinstance(props, dict) and set(props) == {"answer", "evidence", "limitations"}
-            and getattr(request, "direct_delivery", False)
-        )
+        schema = request.output_schema
+        props = schema.get("properties", {})
+        standard_delivery = isinstance(props, dict) and set(props) == {
+            "answer", "evidence", "limitations",
+        }
+        legacy = standard_delivery and props["limitations"] == LEGACY_LIMITATION_SCHEMA
+        final_delivery = standard_delivery and getattr(request, "direct_delivery", False)
         guidance = f"{request.system_instruction}\n{WORKER_SCHEMA_RULE}"
         if final_delivery:
             guidance += f"\n{DELIVERY_SCOPE_INSTRUCTION}\n{SOURCE_PRESENTATION_INSTRUCTION}\n{FOCUSED_DELIVERY_FIELDS}"
         if final_delivery and LOOKUP_WRITER_MARKER in request.task_instruction:
             guidance += f"\n{LOOKUP_WRITER_INSTRUCTION}"
-        request = replace(request, system_instruction=guidance)
+        if legacy:
+            # Graph bindings, state, checkpoints, and typed results use the original shape.
+            schema = {**schema, "properties": {
+                **props, "limitations": {"type": "array", "items": {"type": "string"}},
+            }}
+        # Ask for lightweight display classification during the existing final
+        # call. Only the wire is augmented; the graph still validates its exact
+        # original result and stores every limitation.
+        # Do not add an optional property to a strict-schema/function-call
+        # backend whose provider may require every declared key.
+        mode = (self.metadata or {}).get("mode")
+        schema, presentation_instruction = presentation_wire(
+            schema, final_delivery=final_delivery and mode in {None, "json_mode"},
+        )
+        guidance += presentation_instruction
         packed = None
         if (
-            self.pack_final_evidence and getattr(request, "direct_delivery", False)
+            self.pack_final_evidence and final_delivery
             and getattr(request, "node_attempt", 1) == 1 and getattr(request, "node_can_retry", False)
-            and isinstance(props, dict) and set(props) == {"answer", "evidence", "limitations"}
         ):
             packed = pack_evidence_handoff(request.input_data)
-        if packed is None:
-            return await self.model.generate(request)
         response = await self.model.generate(replace(
-            request, input_data=packed.data,
-            system_instruction=f"{request.system_instruction}\n{SOURCE_GUIDANCE}",
+            request, output_schema=schema,
+            input_data=packed.data if packed else request.input_data,
+            system_instruction=f"{guidance}\n{SOURCE_GUIDANCE}" if packed else guidance,
+            task_instruction=(
+                f"{request.task_instruction}\n{LEGACY_LIMITATION_WIRE_INSTRUCTION}"
+                if legacy else request.task_instruction
+            ),
         ))
-        if has_wire_reference(response.payload):
-            # The engine already handles model failures, budgets, and retries.
-            # On retry the same node receives its full original input.
+        if packed and has_wire_reference(response.payload):
+            # The engine handles the retry using the original, unpacked input.
             raise ModelCallError(
                 "MODEL_RESPONSE_INVALID", "Use original source URLs, not temporary references",
                 retryable=True, usage=response.usage, provider_request_id=response.provider_request_id,
             )
-        return replace(response, response_metadata={
-            **response.response_metadata,
-            "evidence_handoff": "shared_source_metadata",
-            "evidence_handoff_bytes_before": packed.bytes_before,
-            "evidence_handoff_bytes_after": packed.bytes_after,
-        })
+        metadata = {}
+        if packed:
+            metadata.update(evidence_handoff="shared_source_metadata",
+                            evidence_handoff_bytes_before=packed.bytes_before,
+                            evidence_handoff_bytes_after=packed.bytes_after)
+        payload, internal_indices = split_presentation(
+            response.payload, enabled=bool(presentation_instruction),
+        )
+        limits = payload.get("limitations") if legacy and isinstance(payload, dict) else None
+        if legacy:
+            # A uniform legacy response is left to the existing engine validator; mixed
+            # arrays and non-strings are not normalized. Record the wire shape separately.
+            metadata["limitations_wire"] = "strings_requested"
+            if isinstance(limits, list) and limits:
+                if all(isinstance(item, str) for item in limits):
+                    payload = {**payload, "limitations": [{"description": item} for item in limits]}
+                    metadata["limitations_wire"] = "strings_adapted_to_legacy"
+                elif all(isinstance(item, dict) for item in limits):
+                    metadata["limitations_wire"] = "legacy_objects_returned"
+        if presentation_instruction:
+            record_internal_limitations(payload, internal_indices)
+        if metadata or payload is not response.payload:
+            return replace(response, payload=payload,
+                           response_metadata={**response.response_metadata, **metadata})
+        return response
 
 
 class KarenPlannerModel:

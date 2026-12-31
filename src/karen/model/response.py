@@ -9,6 +9,7 @@ from dynamic_graph.execution.errors import ToolCallError
 from markdown_it import MarkdownIt
 
 from ..message import messages
+from .limitation_presentation import hidden_limitation_indices
 from ..tools.pdf_download import CAPABILITY as PDF_DOWNLOAD_CAPABILITY, MAX_DOCUMENTS
 from ..tools.browser import CAPABILITY as BROWSER_OPEN_CAPABILITY, MAX_URLS, STATUSES, validated_urls
 
@@ -208,6 +209,17 @@ def _completed_file_operations(result: RunResult) -> list[str]:
     return list(dict.fromkeys(operations))
 
 
+def _limitation_texts(value) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    if all(isinstance(item, str) for item in value):
+        return value
+    # Read existing results without modifying stored outputs or their graph schema.
+    if all(isinstance(item, dict) and isinstance(item.get("description"), str) for item in value):
+        return [item["description"] for item in value]
+    return None
+
+
 _CITATION_NUMBER = re.compile(r"\[([1-9][0-9]{0,7})\]")
 _PUBLIC_REFERENCE = re.compile(r"https?://[^/\s<>\x00-\x1f]+[^\s<>\x00-\x1f]*", re.IGNORECASE)
 
@@ -242,7 +254,15 @@ def _compact_source_references(answer: str, evidence: list[dict]) -> list[str] |
     ]
 
 
-def format_result(result: RunResult, *, delivery_scope: str = "standard") -> str:
+def result_display_options(goal):
+    context = goal.context if goal is not None else {}
+    return {
+        "delivery_scope": context.get("delivery_scope", "standard"),
+        "full_limitations": context.get("full_limitation_delivery") is True,
+    }
+
+
+def format_result(result: RunResult, *, delivery_scope: str = "standard", full_limitations=False) -> str:
     lines = []
     if result.execution_status == "FAILED":
         completed = _completed_file_operations(result)
@@ -322,18 +342,16 @@ def format_result(result: RunResult, *, delivery_scope: str = "standard") -> str
                              for item in sources)
         elif (
             name == "limitations"
-            and isinstance(value, list)
-            and all(isinstance(item, str) or
-                    (isinstance(item, dict) and "description" in item) for item in value)
+            and (limitations := _limitation_texts(value)) is not None
         ):
-            raw = [item if isinstance(item, str) else item["description"] for item in value]
+            internal = set() if full_limitations else hidden_limitation_indices(result)
             descriptions = [
-                str(item) for item in raw
-                if not has_answer or (
-                    isinstance(item, str) and item.strip()
-                    and item not in answer
-                    and not re.fullmatch(r"[A-Z][A-Z0-9_]*", item.strip())
-                )
+                text for index, text in enumerate(limitations)
+                if index not in internal and (not has_answer or (
+                    text.strip()
+                    and text not in answer
+                    and (full_limitations or not re.fullmatch(r"[A-Z][A-Z0-9_]*", text.strip()))
+                ))
             ]
             if descriptions:
                 lines.append(messages.LIMITATIONS_LABEL)
@@ -380,7 +398,7 @@ def format_task_event(event, *, json_output=False):
             return "\n".join((
                 messages.TASK_RESULT_NOT_SAVED,
                 messages.TASK_RESULT_RUN_REFERENCE.format(run_id=result.run_id),
-                format_result(result),
+                format_result(result, **result_display_options(event.turn.session.goal)),
             ))
         return messages.TASK_RESULT_NOT_SAVED
     if event.state == "cancelled" and (event.turn is None or event.turn.result is None):
@@ -392,9 +410,8 @@ def format_task_event(event, *, json_output=False):
         return messages.TASK_ERROR.format(code="NO_RESULT")
     if turn.result is not None:
         goal = getattr(turn.session, "goal", None)
-        scope = goal.context.get("delivery_scope", "standard") if goal is not None else "standard"
         return turn.result.model_dump_json(indent=2) if json_output else format_result(
-            turn.result, delivery_scope=scope,
+            turn.result, **result_display_options(goal),
         )
     if turn.response is not None:
         return turn.response if json_output else _format_inline_items(turn.response)

@@ -2,6 +2,11 @@
 
 from ..prompt.prompts import ANSWER_PRESENTATION_INSTRUCTION
 
+LEGACY_LIMITATION_WIRE_INSTRUCTION = (
+    "For this response, return limitations as an array of plain strings, one per limitation. "
+    "Do not wrap them in description objects, even if older instructions use that format."
+)
+
 WEB_TOOL_SELECTION = """
 
 For web discovery, honor any search provider explicitly requested by the user

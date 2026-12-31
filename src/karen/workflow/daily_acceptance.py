@@ -10,11 +10,14 @@ from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..prompt.prompts import NATURAL_PROSE_INSTRUCTION
 from ..tools.trending import github_trending_renderer
 from .contracts import CriterionEvidence
 from .daily_proof import DAILY_URL, _open_fd
 
 _REVIEWED_GRAPH = "7dcf486ad0fc686596cbd1c80946d011aa6bc8f4615f848ec8ec5593fb973922"
+# The acceptance checks cover receipt and source contracts, not prose style.
+_REVIEWED_EXECUTION_GRAPH = "04d3d9691970c5b74948f8ee3224e70ffac6a0854c4880831f36dcd05b5fbcd0"
 _REVIEWED_OBJECTIVE = "7f2025c9d64dbece5e887c48aaa2404fc7bfc5b2c1c5beb4b6c47f4fea5acc6e"
 _REVIEWED_RENDER = "1213306b4e70752e4239887437c5d8e1ee4574dfb803b252e07a0633f3eef158"
 _SOURCE = "fetch_trending"
@@ -139,10 +142,31 @@ def reviewed_daily_day(goal, graph):
             return None
         bindings["path"] = {"literal": "<DAILY_DEST>"}
         bindings["overwrite"] = {"literal": False}
-        encoded = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-        return day if sha256(encoded).hexdigest() == _REVIEWED_GRAPH else None
+        if _graph_fingerprint(doc) == _REVIEWED_GRAPH:
+            return day
+        return day if _daily_execution_fingerprint(doc) == _REVIEWED_EXECUTION_GRAPH else None
     except (AttributeError, KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
         return None
+
+
+def _graph_fingerprint(document):
+    encoded = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return sha256(encoded).hexdigest()
+
+
+def _daily_execution_fingerprint(document):
+    """Ignore only the exact shared prose suffix on both registered model nodes."""
+    relevant = {"parse_trending", "final_report"}
+    nodes = []
+    for node in document["nodes"]:
+        if node["id"] in relevant:
+            instruction = node.get("instruction")
+            if not isinstance(instruction, str) or not instruction.endswith(NATURAL_PROSE_INSTRUCTION):
+                return None
+            node = {**node, "instruction": instruction.removesuffix(NATURAL_PROSE_INSTRUCTION)}
+            relevant.remove(node["id"])
+        nodes.append(node)
+    return None if relevant else _graph_fingerprint({**document, "nodes": nodes})
 
 
 async def reviewed_daily_renderer():

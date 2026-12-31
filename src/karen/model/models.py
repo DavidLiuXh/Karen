@@ -18,6 +18,7 @@ from pydantic import TypeAdapter
 
 from ..prompt.prompts import DELIVERY_SCOPE_INSTRUCTION, RESPONSE_INSTRUCTION, SOURCE_PRESENTATION_INSTRUCTION
 from ..tools.output_contracts import prefer_count_contracts
+from .local_workers import try_local_worker
 from .evidence_handoff import SOURCE_GUIDANCE, has_wire_reference, pack_evidence_handoff
 from .planner_schemas import (
     SCHEMA_WIRE_INSTRUCTION,
@@ -149,6 +150,9 @@ class KarenWorkerModel:
     async def generate(self, request):
         if request.role != "worker":
             return await self.model.generate(request)
+        local = try_local_worker(request)
+        if local is not None:
+            return local
         props = request.output_schema.get("properties", {})
         final_delivery = (
             isinstance(props, dict) and set(props) == {"answer", "evidence", "limitations"}

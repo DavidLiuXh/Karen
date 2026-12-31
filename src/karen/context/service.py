@@ -164,10 +164,10 @@ class ContextMemory:
         )
         return receipt
 
-    def finish_request(self, conversation_id, request_id):
+    def finish_request(self, conversation_id, request_id, *, raw_only=False):
         self._require_started()
         # Use the raw writer's FIFO so all prior events are durable before release.
-        self._queue.put_nowait((None, (conversation_id, request_id)))
+        self._queue.put_nowait((None, (conversation_id, request_id, raw_only)))
 
     @asynccontextmanager
     async def foreground(self):
@@ -187,8 +187,14 @@ class ContextMemory:
             event_id, state = await self._queue.get()
             try:
                 if event_id is None:
-                    await self._io(self.storage.release_request, *state)
+                    skipped = await self._io(self.storage.release_request, *state)
                     self._release_failures.discard(state)
+                    if skipped:
+                        for event_id in skipped:
+                            self._trace_links.pop(event_id, None)
+                        self.observer.emit("memory.request_raw_only", data={
+                            "request_id": state[1], "event_count": len(skipped),
+                        })
                     self._wake.set()
                     continue
                 event, receipt, submitted, _ = self._pending[event_id]

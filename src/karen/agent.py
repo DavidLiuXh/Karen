@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -23,9 +24,11 @@ from .message import messages
 from .observability import Observer
 from .observability.viewer import TraceStore
 from .task.addressing import task_reference_ids
+from .model.local_workers import reviewed_local_workers
 from .task.exact_save import ExactSave, VERIFY, VERSION, WRITER, build_exact_save
 from .task.resources import ExecutionResources
 from .workflow import CompletedWorkflowRun, ReusableWorkflows, WorkflowRequest
+from .workflow.daily_acceptance import reviewed_daily_day
 
 
 @dataclass(frozen=True)
@@ -119,9 +122,12 @@ class Karen:
                 self._capture(session, "assistant_message", {"content": text}, warnings, raw_only=True)
         return tuple(warnings)
 
-    def finish_memory_request(self, session):
+    def finish_memory_request(self, session, *, raw_only=False):
         if self.memory is not None:
-            self.memory.finish_request(session.conversation_id, session.request_id)
+            if raw_only:
+                self.memory.finish_request(session.conversation_id, session.request_id, raw_only=True)
+            else:
+                self.memory.finish_request(session.conversation_id, session.request_id)
 
     async def _recorded_task_history(
         self, session, user_input, *, task_ids, search_quotes=False, bound_task_id=None
@@ -238,13 +244,15 @@ class Karen:
             )
             async with self._foreground():
                 keep_open = False
+                raw_only_memory = False
                 try:
                     if session.bound_workflow_id is not None:
                         with self.observer.span("turn", request_id=session.request_id) as outcome:
-                            turn = await self._advance_bound_workflow(
+                            turn, routine_success = await self._advance_bound_workflow(
                                 session, user_input, policy, cancellation_token, trace_id,
                                 task_id, turn_id,
                             )
+                            raw_only_memory = routine_success and not capture_todo
                             outcome["outcome"] = turn.result.execution_status
                             input_outcome.update(outcome)
                             return turn
@@ -386,7 +394,7 @@ class Karen:
                         return turn
                 finally:
                     if not keep_open:
-                        self.finish_memory_request(session)
+                        self.finish_memory_request(session, raw_only=raw_only_memory)
 
     async def _advance_bound_workflow(
         self, session, text, policy, cancellation_token, trace_id, task_id, turn_id,
@@ -409,6 +417,16 @@ class Karen:
             workflow = await self.workflows.bind(session.bound_workflow_id, request)
         except (ValueError, OSError, TimeoutError) as exc:
             raise RunFailure("BOUND_WORKFLOW_UNAVAILABLE", str(exc)) from exc
+        # A bound workflow is the scheduler's generated input, rather than a
+        # new user interaction. Only an exact, reviewed routine with a fresh
+        # request can opt out of derived memory; unknown workflows and ordinary
+        # manual requests keep the normal extraction policy.
+        routine = (
+            not session.messages and session.goal is None and session.reply is None
+            and not session.questions and not session.workflow_pending
+            and os.getenv("KAREN_ROUTINE_WORKFLOW_MEMORY", "raw_only").lower() == "raw_only"
+            and reviewed_daily_day(workflow.goal, workflow.graph_spec) is not None
+        )
         session = session.model_copy(update={
             "goal": workflow.goal, "bound_workflow_id": None,
             "messages": (*session.messages, Message(role="user", content=text)),
@@ -417,7 +435,10 @@ class Karen:
         result, deliveries = await self._run_goal(
             session, policy, cancellation_token, task_id, turn_id, trace_id, workflow,
         )
-        return self._completed_turn(session, result, None, warnings, trace_id, deliveries, workflow)
+        turn = self._completed_turn(session, result, None, warnings, trace_id, deliveries, workflow)
+        # Decide at successful completion, after all events have been captured.
+        # Failures, approvals and interruptions keep the original memory path.
+        return turn, bool(routine and result.execution_status == "COMPLETED" and result.output_complete)
 
     async def _advance_turn(
         self,
@@ -762,7 +783,9 @@ class Karen:
                     },
                 )
                 if workflow is not None and workflow.status == "matched":
-                    with self.observer.span("workflow.execution"):
+                    with self.observer.span("workflow.execution"), reviewed_local_workers(
+                        session.goal, workflow.graph_spec, self.observer
+                    ):
                         result = await self.engine.run_graph(
                             goal=session.goal,
                             graph_spec=workflow.graph_spec,

@@ -37,7 +37,14 @@ def sample():
 def delivery():
     return {"answer": "结论独立表达。",
             "evidence": [{"source": URL, "text": "乙：独立材料反驳甲。"}],
-            "limitations": [{"description": "必须保留反例"}]}
+            "limitations": ["必须保留反例"]}
+
+
+def flat_goal(**kwargs):
+    goal = GoalSpec(**kwargs)
+    schema = goal.output_schema.document()
+    schema["properties"]["limitations"] = {"type": "array", "items": {"type": "string"}}
+    return GoalSpec.model_validate({**goal.model_dump(mode="json"), "output_schema": schema})
 
 
 def graph_for(goal):
@@ -98,7 +105,7 @@ async def test_run_graph_uses_only_final_handoff_and_retries_with_original_input
     tmp_path, enabled, max_attempts, leak, packed,
 ):
     initial = sample()
-    goal = GoalSpec(objective="Review synthetic contradictory evidence", inputs=initial)
+    goal = flat_goal(objective="Review synthetic contradictory evidence", inputs=initial)
     answer = delivery()
     if leak:
         responses = [ModelResponse({**answer, "answer": "引用 KR_SRC_1。"},
@@ -136,9 +143,119 @@ async def test_run_graph_uses_only_final_handoff_and_retries_with_original_input
 
 async def test_non_delivery_worker_request_keeps_original_input():
     raw = sample()
-    goal = GoalSpec(objective="Collect evidence, do not synthesize", inputs=raw)
+    goal = flat_goal(objective="Collect evidence, do not synthesize", inputs=raw)
     req = ModelRequest("worker", "worker system", "Extract", raw, goal.output_schema.document(),
                        node_can_retry=True)
     backend = FakeModelClient([delivery()])
     await KarenWorkerModel(backend, pack_final_evidence=True).generate(req)
     assert backend.requests[0].input_data == raw
+
+
+@pytest.mark.parametrize(("packed", "old_wire"), [(False, False), (True, False), (True, True)])
+async def test_saved_graph_keeps_legacy_contract_while_worker_can_use_flat_list(
+    tmp_path, packed, old_wire,
+):
+    # The legacy goal and graph are serialized and loaded exactly as a reusable workflow
+    # would read them. The engine keeps the old shape for state writes and result storage.
+    from karen.model.models import LEGACY_LIMITATION_SCHEMA
+    from karen.model.response import format_result
+
+    schema = GoalSpec(objective="Review").output_schema.document()
+    schema["properties"]["limitations"] = LEGACY_LIMITATION_SCHEMA
+    goal = GoalSpec(objective="Review older saved workflow", inputs=sample(), output_schema=schema)
+    goal = GoalSpec.model_validate_json(goal.model_dump_json())
+    graph = GraphSpec.model_validate_json(graph_for(goal).model_dump_json())
+    before = graph.model_dump_json()
+    flat = {**delivery(), "limitations": ["保留来源之间的分歧。", "附录并未公开。"]}
+    legacy = {**flat, "limitations": [{"description": line} for line in flat["limitations"]]}
+    # Some providers can still echo the old objects because a stored instruction contains
+    # a historical example. That shape already passes the original engine contract.
+    backend = FakeModelClient([legacy if old_wire else flat])
+    planner = FakeModelClient([])
+    engine = DynamicGraphEngine(config=EngineConfig(runs_dir=tmp_path),
+                                models=ModelBindings(planner, KarenWorkerModel(
+                                    backend, pack_final_evidence=packed,
+                                )))
+    result = await engine.run_graph(goal=goal, graph_spec=graph, policy=ExecutionPolicy())
+    assert result.execution_status == "COMPLETED", result.diagnostics
+    assert result.outputs == legacy
+    assert not planner.requests
+    assert len(backend.requests) == 1
+    wire = backend.requests[0]
+    assert wire.output_schema["properties"]["limitations"] == {
+        "type": "array", "items": {"type": "string"},
+    }
+    assert (SOURCE_TABLE in wire.input_data) is packed
+    assert graph.model_dump_json() == before
+    rendered = format_result(result)
+    assert rendered.index(flat["limitations"][0]) < rendered.index(flat["limitations"][1])
+    assert URL in rendered
+
+
+async def test_new_planned_task_accepts_limitation_strings_on_first_attempt(tmp_path):
+    from karen.model.models import KarenPlannerModel
+
+    goal = flat_goal(objective="核对公开资料", inputs=sample())
+    planned = graph_for(goal)
+    planner = FakeModelClient([{
+        "response_version": "1.0", "outcome": "graph",
+        "graph": planned.document(), "diagnostics": [],
+    }])
+    worker = FakeModelClient([delivery()])
+    engine = DynamicGraphEngine(config=EngineConfig(runs_dir=tmp_path),
+                                models=ModelBindings(KarenPlannerModel(planner),
+                                                     KarenWorkerModel(worker)))
+    result = await engine.run(goal=goal, policy=ExecutionPolicy())
+    assert result.execution_status == "COMPLETED", result.diagnostics
+    assert len(planner.requests) == len(worker.requests) == 1
+    assert planner.requests[0].input_data["goal"]["output_schema"] == goal.output_schema.document()
+    assert result.outputs == delivery()
+
+
+async def test_saved_legacy_checkpoint_resumes_without_replanning(tmp_path):
+    from dynamic_graph import ToolDefinition, ToolDispatch
+    from karen.model.models import LEGACY_LIMITATION_SCHEMA
+
+    schema = GoalSpec(objective="报告").output_schema.document()
+    schema["properties"]["limitations"] = LEGACY_LIMITATION_SCHEMA
+    goal = GoalSpec(objective="报告", output_schema=schema)
+    graph = graph_for(goal).document()
+    graph["nodes"][0]["depends_on"] = ["pause"]
+    empty = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+    graph["nodes"].insert(0, {
+        "id": "pause", "kind": "tool", "capability": {"name": "demo.check", "version": "1.0.0"},
+        "input_schema": empty, "output_schema": empty, "input_bindings": {}, "writes": [],
+        "depends_on": [],
+    })
+    tool_calls = []
+
+    async def check(inputs, ctx):
+        tool_calls.append((inputs, ctx.bound_dispatch))
+        return {}
+
+    config = EngineConfig(runs_dir=tmp_path)
+    blocked = FakeModelClient([])
+    first = DynamicGraphEngine(config=config, models=ModelBindings(blocked, blocked))
+    policy = ExecutionPolicy(allowed_tools=["demo.check@1.0.0"])
+    tool = ToolDefinition(name="demo.check", version="1.0.0",
+                          description="Offline checkpoint fixture", input_schema=empty,
+                          output_schema=empty, handler=check, read_only=True)
+    first.register_tool(tool)
+    linked = []
+    waiting = await first.run_graph(
+        goal=goal, graph_spec=GraphSpec.model_validate(graph), policy=policy,
+        on_run_started=linked.append, tool_approval=lambda **_: {"why": "synthetic pause"},
+    )
+    assert waiting.execution_status == "AWAITING_APPROVAL", waiting.diagnostics
+    assert linked == [waiting.run_id]
+    assert not tool_calls and not blocked.requests
+    planner, worker = FakeModelClient([]), FakeModelClient([delivery()])
+    reopened = DynamicGraphEngine(config=config, models=ModelBindings(planner,
+                                                                       KarenWorkerModel(worker)))
+    reopened.register_tool(tool)
+    complete = await reopened.resume(run_id=waiting.run_id, policy=policy,
+                                     tool_approval=lambda **_: ToolDispatch(inputs={}))
+    assert complete.execution_status == "COMPLETED", complete.diagnostics
+    assert complete.run_id == waiting.run_id
+    assert len(worker.requests) == 1 and not planner.requests and tool_calls == [({}, True)]
+    assert complete.outputs == {**delivery(), "limitations": [{"description": "必须保留反例"}]}

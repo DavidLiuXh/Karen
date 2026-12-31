@@ -11,6 +11,7 @@ DELIVERY_SCOPE_DESCRIPTION = (
 )
 DELIVERY_GOAL_RULE = DELIVERY_SCOPE_INSTRUCTION + """
 根据本轮请求填写 delivery_scope，默认 standard。lookup 只用于有限的只读查找，外部资料仍要核实。
+若用户明确要求完整限制、所有核验缺口、处理过程或审计信息（即使这些信息平时仅供内部使用），full_limitation_delivery=true；复核时检查此标记，不得以精简为由省略用户明确要求的内容。
 目标与每条成功标准都只能描述用户需要拿到的结果及必要正确性；内部验证不是独立交付项。
 若且仅若本轮完整要求是原样打开明确提供或已选定的完整网页链接，无任何新增查证、筛选、下载、其他操作或解释，使用 delivery_scope=receipt 和 direct_receipt_capability="browser.open_urls@1.0.0"，inputs 只含 urls 字符串列表，output_schema 只含 browser_launches。否则 direct_receipt_capability=null。它只声明单工具即可交付，不是授权或成功证明。复核也必须检查该前提。
 复核时，如果 draft 将未要求的全面查证、权利/许可报告、逐条出处论证、检索日志或额外分析列为成功标准，

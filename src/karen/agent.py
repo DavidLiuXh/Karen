@@ -26,6 +26,7 @@ from .observability.viewer import TraceStore
 from .task.addressing import task_reference_ids
 from .model.local_workers import reviewed_local_workers
 from .task.direct_receipt import compile_direct_receipt
+from .model.limitation_presentation import limitation_presentation_scope, finalize_presentation
 from .task.exact_save import ExactSave, VERIFY, VERSION, WRITER, build_exact_save
 from .task.resources import ExecutionResources
 from .workflow import CompletedWorkflowRun, ReusableWorkflows, WorkflowRequest
@@ -778,7 +779,7 @@ class Karen:
                 self.link_run(task_id, turn_id, run_id, session, trace_id, **workflow_ref)
             recovery["on_run_started"] = link
         async with self.resources.run(self.engine.list_capabilities()):
-            with self.observer.span("execution"):
+            with self.observer.span("execution"), limitation_presentation_scope(session.goal) as presentation:
                 self.observer.emit(
                     "execution.started",
                     data={
@@ -809,6 +810,7 @@ class Karen:
                         goal=session.goal, policy=policy, cancellation_token=cancellation_token,
                         **recovery,
                     )
+                result = finalize_presentation(result, presentation)
                 deliveries = self._execution_result(result, task_id, turn_id)
         return result, deliveries
 
@@ -819,7 +821,7 @@ class Karen:
         trace_id = uuid4().hex
         with self.observer.span("turn", trace_id=trace_id, task_id=task_id, turn_id=turn_id,
                                 conversation_id=session.conversation_id, request_id=session.request_id):
-            with self.observer.span("execution"):
+            with self.observer.span("execution"), limitation_presentation_scope(session.goal) as presentation:
                 async with self.resources.run(self.engine.list_capabilities()):
                     exact_save = bool(session.goal and session.goal.context.get("exact_reply_save") is True)
                     self.observer.emit("execution.resuming_checkpoint", data={"run_id": run_id})
@@ -828,6 +830,7 @@ class Karen:
                         cancellation_token=cancellation_token,
                         **self._approval_options(task_id, turn_id),
                     )
+                    result = finalize_presentation(result, presentation)
                     deliveries = self._execution_result(result, task_id, turn_id)
                 workflow = self.execution_workflow(turn_id) if self.execution_workflow is not None else None
                 self._record_workflow_outcome(session, result, workflow)
